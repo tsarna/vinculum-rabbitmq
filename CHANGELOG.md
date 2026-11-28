@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Client.Stop` waits for the sender channel watchers.** A watcher already
+  part-way through a channel recovery when `Stop` cancelled the life context
+  finished that recovery after `Stop` had returned, and logged its outcome —
+  under `zaptest`, through a `*testing.T` that had already finished, which the
+  race detector reports. `Stop` now joins them once the connection is closed,
+  and a recovery that finds the client stopping gives up without opening a
+  channel or reporting a failure. The receiver channel watchers are still not
+  joined: their recovery waits on a delivery in flight, and joining them waits
+  on the receiver lifecycle work in #2.
+
 - **A failed settle of a delivery is logged, however it was made.** The
   receiver logged a failed ack or nack only when it settled the delivery
   itself. The settle points that settle on the framework's behalf discard
