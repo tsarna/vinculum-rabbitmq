@@ -167,10 +167,33 @@ func (r *RMQReceiver) newSettler(d amqp.Delivery) (bus.Settler, *deliverySettleO
 	}
 	ops := &deliverySettleOps{r: r, d: d, epoch: r.epoch.Load()}
 	r.unsettled.Add(1)
+	opts := []bus.SettlerOption{bus.OnSettleFailure(ops.settleFailed)}
 	if r.ackMode == AckAfterHandling {
-		return bus.NewSettler(ops, bus.AutoSettle()), ops
+		opts = append(opts, bus.AutoSettle())
 	}
-	return bus.NewSettler(ops), ops
+	return bus.NewSettler(ops, opts...), ops
+}
+
+// settleFailed logs a settle that failed, wherever it was made: by this
+// receiver, by an expression calling inbound::ack(), or by a settle point
+// downstream that settles on the framework's behalf and discards the error.
+// It is the one place every settle of this delivery passes through, so it is
+// the one place a failure is logged.
+//
+// A failed or stale settle sent nothing the broker accepted, so the delivery
+// is redelivered once its channel goes; the log line is what lets an operator
+// see the duplicate coming.
+func (o *deliverySettleOps) settleFailed(_ context.Context, f bus.SettleFailure) {
+	fields := []zap.Field{
+		zap.String("queue", o.r.queue),
+		zap.String("routing_key", o.d.RoutingKey),
+		zap.String("verb", f.Verb),
+	}
+	if f.Reason != "" {
+		fields = append(fields, zap.String("reason", f.Reason))
+	}
+	o.r.logger.Warn("rabbitmq receiver: settle failed; the message will be redelivered",
+		append(fields, zap.Error(f.Err))...)
 }
 
 // ack settles a delivery this receiver is answering for itself. A nil settler
@@ -179,9 +202,8 @@ func (r *RMQReceiver) ack(ctx context.Context, settler bus.Settler) {
 	if settler == nil {
 		return
 	}
-	if _, err := settler.Ack(ctx); err != nil {
-		r.logger.Warn("rabbitmq receiver: ack failed", zap.Error(err))
-	}
+	// A failure is logged by the settler's OnSettleFailure hook.
+	_, _ = settler.Ack(ctx)
 }
 
 // nack settles a delivery this receiver is answering for itself. reason is
@@ -191,7 +213,6 @@ func (r *RMQReceiver) nack(ctx context.Context, settler bus.Settler) {
 	if settler == nil {
 		return
 	}
-	if _, err := settler.Nack(ctx, ""); err != nil {
-		r.logger.Warn("rabbitmq receiver: nack failed", zap.Error(err))
-	}
+	// A failure is logged by the settler's OnSettleFailure hook.
+	_, _ = settler.Nack(ctx, "")
 }

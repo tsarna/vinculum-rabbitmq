@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   joined: their recovery waits on a delivery in flight, and joining them waits
   on the receiver lifecycle work in #2.
 
+- **A failed settle of a delivery is logged, however it was made.** The
+  receiver logged a failed ack or nack only when it settled the delivery
+  itself. The settle points that settle on the framework's behalf discard
+  what a settle returns, so an ack that failed there, or one refused because
+  the channel had reconnected, left nothing in the log. Every failed settle is
+  now logged once, at Warn, with the queue, routing key, verb and error,
+  through vinculum-bus's `OnSettleFailure`. This line replaces the receiver's
+  own `ack failed` and `nack failed` warnings. Requires vinculum-bus v0.21.0.
+
 ## [0.10.0] - 2026-09-20
 
 ### Fixed
