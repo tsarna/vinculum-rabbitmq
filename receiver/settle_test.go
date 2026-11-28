@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	bus "github.com/tsarna/vinculum-bus"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // settlingSubscriber settles the delivery it is handed, the way a vinculum
@@ -274,4 +276,30 @@ func TestAckAfterHandling_GoesThroughTheSettler(t *testing.T) {
 
 	assert.Equal(t, 1, ack.nacks)
 	assert.Equal(t, 0, ack.acks, "automatic acknowledgement must not overrule a settle that already happened")
+}
+
+// An ack that fails settles nothing, and the settle points that settle on the
+// framework's behalf discard the error. The receiver logs it — once, whoever
+// made the settle — so a message that will come back is visible somewhere.
+func TestAFailedAckIsLoggedOnce(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	r, err := NewReceiver().
+		WithQueue("q").
+		WithSubscriber(&settlingSubscriber{}).
+		WithLogger(zap.New(core)).
+		Build()
+	require.NoError(t, err)
+
+	d, ack := newDelivery("ex", "foo", []byte("x"), nil)
+	ack.ackErr = errors.New("channel/connection is not open")
+	r.handleDelivery(context.Background(), d)
+
+	require.Equal(t, 1, logs.Len())
+	entry := logs.All()[0]
+	assert.Equal(t, "rabbitmq receiver: settle failed; the message will be redelivered", entry.Message)
+	fields := entry.ContextMap()
+	assert.Equal(t, "q", fields["queue"])
+	assert.Equal(t, "foo", fields["routing_key"])
+	assert.Equal(t, "ack", fields["verb"])
+	assert.Contains(t, fields["error"], "not open")
 }
