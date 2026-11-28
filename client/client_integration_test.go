@@ -6,10 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +33,12 @@ import (
 //	RABBITMQ_HOST, RABBITMQ_PORT, RABBITMQ_VHOST  the AMQP listener
 //	RABBITMQ_USER, RABBITMQ_PASS                  credentials, also used for the management API
 //	RABBITMQ_MGMT_URL                             management API base URL
+//	RABBITMQ_PROMETHEUS_URL                       Prometheus plugin base URL
+//
+// None of what they read from the broker comes from the management plugin's
+// metrics collection, which RabbitMQ has deprecated and the CI broker turns
+// off: connections come from connection tracking, through the management API's
+// per-user endpoints, and channels from the Prometheus plugin.
 //
 // Without RABBITMQ_HOST they skip. With it, the rest are required: a test that
 // skipped for want of a variable CI forgot to set would pass without running.
@@ -45,6 +54,7 @@ type brokerEnv struct {
 	host, port, vhost string
 	user, pass        string
 	mgmtURL           string
+	promURL           string
 }
 
 func loadBrokerEnv(t *testing.T) brokerEnv {
@@ -62,6 +72,7 @@ func loadBrokerEnv(t *testing.T) brokerEnv {
 		{"RABBITMQ_USER", &e.user},
 		{"RABBITMQ_PASS", &e.pass},
 		{"RABBITMQ_MGMT_URL", &e.mgmtURL},
+		{"RABBITMQ_PROMETHEUS_URL", &e.promURL},
 	} {
 		*v.dst = os.Getenv(v.name)
 		if *v.dst == "" {
@@ -69,6 +80,7 @@ func loadBrokerEnv(t *testing.T) brokerEnv {
 		}
 	}
 	e.mgmtURL = strings.TrimRight(e.mgmtURL, "/")
+	e.promURL = strings.TrimRight(e.promURL, "/")
 	return e
 }
 
@@ -93,9 +105,17 @@ func (e brokerEnv) mgmt(method, path string) (int, []byte, error) {
 	return resp.StatusCode, body, nil
 }
 
-// vhostConnections lists the names of the broker's connections on the vhost.
-func (e brokerEnv) vhostConnections() ([]string, error) {
-	status, body, err := e.mgmt(http.MethodGet, "/api/vhosts/"+url.PathEscape(e.vhost)+"/connections")
+// userConnectionsPath is the management API's endpoint for the connections of
+// the test user. It reads connection tracking rather than the deprecated
+// metrics collection, so it lists and closes connections with that collection
+// off.
+func (e brokerEnv) userConnectionsPath() string {
+	return "/api/connections/username/" + url.PathEscape(e.user)
+}
+
+// userConnections lists the names of the test user's connections on the vhost.
+func (e brokerEnv) userConnections() ([]string, error) {
+	status, body, err := e.mgmt(http.MethodGet, e.userConnectionsPath())
 	if err != nil {
 		return nil, err
 	}
@@ -103,63 +123,114 @@ func (e brokerEnv) vhostConnections() ([]string, error) {
 		return nil, fmt.Errorf("list connections: status %d: %s", status, body)
 	}
 	var conns []struct {
-		Name string `json:"name"`
+		Name  string `json:"name"`
+		Vhost string `json:"vhost"`
 	}
 	if err := json.Unmarshal(body, &conns); err != nil {
 		return nil, err
 	}
-	names := make([]string, len(conns))
-	for i, c := range conns {
-		names[i] = c.Name
+	var names []string
+	for _, c := range conns {
+		if c.Vhost == e.vhost {
+			names = append(names, c.Name)
+		}
 	}
 	return names, nil
 }
 
-// brokerChannel is a channel as the management API lists it. Publishes is the
-// number of messages the broker has counted published on it, which trails the
-// publishes themselves by up to a statistics interval.
-type brokerChannel struct {
-	Number       int `json:"number"`
-	MessageStats struct {
-		Publishes int `json:"publish"`
-	} `json:"message_stats"`
-}
+// brokerChannels is the broker's open channels, as the Prometheus plugin's
+// per-object metrics report them: the publishes counted on each, keyed by the
+// channel's process id. A channel is open while it reports
+// rabbitmq_channel_consumers, a gauge whose series goes when the channel does;
+// rabbitmq_channel_messages_published_total outlives it, so it only supplies
+// the counts. Both trail the channels themselves by up to a statistics
+// interval: a channel appears with its first statistics.
+//
+// These metrics are not labelled with a connection, and nothing that is not
+// deprecated links a channel to one. Nothing but these tests uses the broker,
+// so every channel listed belongs to the client.
+type brokerChannels map[string]int
 
-// connectionChannels lists the channels open on the named connection.
-func (e brokerEnv) connectionChannels(conn string) ([]brokerChannel, error) {
-	status, body, err := e.mgmt(http.MethodGet, "/api/connections/"+url.PathEscape(conn)+"/channels")
+func (e brokerEnv) channels() (brokerChannels, error) {
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(e.promURL + "/metrics/per-object")
 	if err != nil {
 		return nil, err
 	}
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("list channels: status %d: %s", status, body)
-	}
-	var chans []brokerChannel
-	if err := json.Unmarshal(body, &chans); err != nil {
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("prometheus metrics: status %d: %s", resp.StatusCode, body)
+	}
+	chans := brokerChannels{}
+	published := map[string]int{}
+	for line := range strings.Lines(string(body)) {
+		name, channel, value, ok := parseChannelSample(line)
+		if !ok {
+			continue
+		}
+		switch name {
+		case "rabbitmq_channel_consumers":
+			chans[channel] = 0
+		case "rabbitmq_channel_messages_published_total":
+			published[channel] += int(value)
+		}
+	}
+	for channel := range chans {
+		chans[channel] = published[channel]
 	}
 	return chans, nil
 }
 
-// awaitChannels waits until the channels listed on the named connection satisfy
-// want, and returns them. what describes want for the failure message. Like the
-// connection listing, this one trails the channels themselves: a new channel
-// appears with its first statistics, up to an interval after it opens.
-func awaitChannels(t *testing.T, e brokerEnv, conn, what string, want func([]brokerChannel) bool) []brokerChannel {
+// parseChannelSample reads a line of the Prometheus text format as a sample
+// labelled with a channel, returning the metric name, the channel label and
+// the value. ok is false for comments and for samples with no channel label.
+// The label values read here are process ids and resource names, so escaped
+// quotes are not handled.
+func parseChannelSample(line string) (name, channel string, value float64, ok bool) {
+	name, rest, found := strings.Cut(strings.TrimSpace(line), "{")
+	if !found || strings.HasPrefix(name, "#") {
+		return "", "", 0, false
+	}
+	labels, rest, found := strings.Cut(rest, "}")
+	if !found {
+		return "", "", 0, false
+	}
+	for label := range strings.SplitSeq(labels, ",") {
+		if v, found := strings.CutPrefix(label, `channel="`); found {
+			channel = strings.TrimSuffix(v, `"`)
+		}
+	}
+	fields := strings.Fields(rest)
+	if channel == "" || len(fields) == 0 {
+		return "", "", 0, false
+	}
+	value, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return "", "", 0, false
+	}
+	return name, channel, value, true
+}
+
+// awaitChannels waits until the broker's open channels satisfy want, and
+// returns them. what describes want for the failure message.
+func awaitChannels(t *testing.T, e brokerEnv, what string, want func(brokerChannels) bool) brokerChannels {
 	t.Helper()
-	var chans []brokerChannel
+	var chans brokerChannels
 	var lastErr error
 	if !assert.Eventually(t, func() bool {
-		chans, lastErr = e.connectionChannels(conn)
+		chans, lastErr = e.channels()
 		return lastErr == nil && want(chans)
 	}, awaitTimeout, pollInterval) {
-		t.Fatalf("connection %s never listed %s; last listing %+v, error %v", conn, what, chans, lastErr)
+		t.Fatalf("the broker never listed %s; last listing %v, error %v", what, chans, lastErr)
 	}
 	return chans
 }
 
-// awaitVhostConnections waits until the management API lists exactly n
-// connections on the vhost, and returns their names.
+// awaitUserConnections waits until the management API lists exactly n of the
+// test user's connections on the vhost, and returns their names.
 //
 // This is how a test finds its client's connection: the broker sees the
 // connection's peer through Docker's port proxy, so the client's local address
@@ -167,15 +238,15 @@ func awaitChannels(t *testing.T, e brokerEnv, conn, what string, want func([]bro
 // one at a time, so waiting for none before the client starts and for one after
 // makes that one the client's. The listing trails the connections themselves,
 // which is why each count is waited for rather than read.
-func awaitVhostConnections(t *testing.T, e brokerEnv, n int) []string {
+func awaitUserConnections(t *testing.T, e brokerEnv, n int) []string {
 	t.Helper()
 	var names []string
 	var lastErr error
 	if !assert.Eventually(t, func() bool {
-		names, lastErr = e.vhostConnections()
+		names, lastErr = e.userConnections()
 		return lastErr == nil && len(names) == n
 	}, awaitTimeout, pollInterval) {
-		t.Fatalf("wanted %d connections on vhost %q; last listing %q, error %v", n, e.vhost, names, lastErr)
+		t.Fatalf("wanted %d connections for user %q on vhost %q; last listing %q, error %v", n, e.user, e.vhost, names, lastErr)
 	}
 	return names
 }
@@ -230,7 +301,7 @@ type harness struct {
 func startClient(t *testing.T, e brokerEnv, mappings ...sender.TopicMapping) *harness {
 	t.Helper()
 	queue, key := testQueue(t, e)
-	awaitVhostConnections(t, e, 0)
+	awaitUserConnections(t, e, 0)
 
 	core, logs := observer.New(zap.InfoLevel)
 	logger := zap.New(core)
@@ -277,7 +348,7 @@ func startClient(t *testing.T, e brokerEnv, mappings ...sender.TopicMapping) *ha
 	require.NoError(t, c.Start(context.Background()))
 	t.Cleanup(func() { _ = c.Stop() })
 	require.Eventually(t, c.IsConnected, awaitTimeout, pollInterval, "the client never connected")
-	connName := awaitVhostConnections(t, e, 1)[0]
+	connName := awaitUserConnections(t, e, 1)[0]
 
 	return &harness{c: c, s: s, sub: sub, key: key, logs: logs, connName: connName}
 }
@@ -338,7 +409,10 @@ func TestIntegration_ForcedConnectionCloseReconnects(t *testing.T) {
 	e := loadBrokerEnv(t)
 	h := startClient(t, e)
 
-	status, body, err := e.mgmt(http.MethodDelete, "/api/connections/"+url.PathEscape(h.connName))
+	// By user rather than by name: closing by name looks the connection up in
+	// the metrics collection, and fails while that lags connection tracking,
+	// if it is on. The client's is the user's only connection.
+	status, body, err := e.mgmt(http.MethodDelete, e.userConnectionsPath())
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNoContent, status, "close connection %s: %s", h.connName, body)
 
@@ -372,11 +446,8 @@ func TestIntegration_SoftChannelCloseRecoversOnSameConnection(t *testing.T) {
 	h := startClient(t, e, sender.TopicMapping{Pattern: "missing/#", Exchange: missing})
 	h.roundTrip(t, "before")
 	conn := h.currentConn()
-	var before []int
-	for _, ch := range awaitChannels(t, e, h.connName, "the sender's and the receiver's channels",
-		func(chans []brokerChannel) bool { return len(chans) == 2 }) {
-		before = append(before, ch.Number)
-	}
+	before := awaitChannels(t, e, "the sender's and the receiver's channels",
+		func(chans brokerChannels) bool { return len(chans) == 2 })
 
 	// Refused, one way or another: the broker closes the channel instead of
 	// confirming. What the sender makes of that is not the point here.
@@ -386,18 +457,27 @@ func TestIntegration_SoftChannelCloseRecoversOnSameConnection(t *testing.T) {
 	h.roundTrip(t, "after-recovery")
 
 	// The sender publishes on the connection the broker already had: two channels
-	// again, and the one that is new has carried the publish just made.
-	// amqp091-go numbers a connection's channels from a rolling index, so the
-	// reopened channel does not take the closed one's number. The client's own
-	// view of its connection cannot show this, since a channel opened elsewhere
-	// looks the same to it; nor can a new channel appearing here, unless it is
-	// the one being published on.
-	awaitChannels(t, e, h.connName, fmt.Sprintf("two channels, one of them new (not among %v) with a publish", before),
-		func(chans []brokerChannel) bool {
-			return len(chans) == 2 && slices.ContainsFunc(chans, func(ch brokerChannel) bool {
-				return !slices.Contains(before, ch.Number) && ch.MessageStats.Publishes >= 1
-			})
+	// again, and the one that is new has carried the publish just made. The
+	// client's own view of its connection cannot show this, since a channel
+	// opened elsewhere looks the same to it; nor can a new channel appearing
+	// here, unless it is the one being published on. The channels are not
+	// listed by connection, but a channel cannot outlive its connection, and
+	// the client's first connection is still the only one.
+	awaitChannels(t, e, fmt.Sprintf("two channels, one of them new (not among %v) with a publish", slices.Sorted(maps.Keys(before))),
+		func(chans brokerChannels) bool {
+			if len(chans) != 2 {
+				return false
+			}
+			for channel, publishes := range chans {
+				if _, old := before[channel]; !old && publishes >= 1 {
+					return true
+				}
+			}
+			return false
 		})
+	conns, err := e.userConnections()
+	require.NoError(t, err)
+	assert.Equal(t, []string{h.connName}, conns, "the broker's connections changed")
 
 	recovering := h.logs.FilterMessage(logSenderRecovering).AllUntimed()
 	require.Len(t, recovering, 1)
