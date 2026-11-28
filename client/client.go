@@ -50,6 +50,15 @@ type Client struct {
 	lifeCtx       context.Context
 	cancelLife    context.CancelFunc
 	reconnectDone chan struct{}
+	// senderWatchers tracks the sender channel watchers, so Stop can wait for
+	// them as it waits for reconnectDone. Only the reconnect goroutine starts
+	// them, and Stop waits only after that goroutine has exited, so no Go can
+	// race the Wait.
+	//
+	// The receiver watchers are not tracked. Their recovery calls
+	// receiver.Stop, which waits without bound for a delivery in flight, so
+	// joining them here would let a stuck handler hang Client.Stop (#2).
+	senderWatchers sync.WaitGroup
 
 	conn        *amqp.Connection
 	receiverChs []*amqp.Channel
@@ -255,6 +264,13 @@ func (c *Client) Stop() error {
 	if conn != nil {
 		stopErrs = append(stopErrs, conn.Close())
 	}
+
+	// A sender watcher already inside a channel recovery when the context was
+	// cancelled finishes that recovery before it notices, and logs as it goes.
+	// Waited for after the connection is closed, not before, because closing
+	// it is what ends a recovery's channel open or confirm.select against a
+	// broker that has stopped answering.
+	c.senderWatchers.Wait()
 	return errors.Join(stopErrs...)
 }
 
@@ -385,7 +401,7 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 	// re-open just the affected channel rather than waiting for the
 	// connection-level reconnect loop to rebuild everything.
 	for i, ch := range senderChs {
-		go c.watchSenderChannel(ctx, i, ch)
+		c.senderWatchers.Go(func() { c.watchSenderChannel(ctx, i, ch) })
 	}
 	for i, ch := range receiverChs {
 		go c.watchReceiverChannel(ctx, i, ch)
@@ -624,7 +640,12 @@ func (c *Client) watchSenderChannel(ctx context.Context, idx int, ch *amqp.Chann
 				zap.Int("code", amqpErr.Code),
 				zap.String("reason", amqpErr.Reason))
 
-			newCh, err := c.recoverSenderChannel(idx)
+			newCh, err := c.recoverSenderChannel(ctx, idx)
+			if err != nil && ctx.Err() != nil {
+				// Stop is under way and closes the connection anyway: the
+				// recovery was abandoned, not failed, and no reconnect follows.
+				return
+			}
 			if err != nil {
 				c.cfg.Logger.Warn("rabbitmq client: sender channel recovery failed; deferring to reconnect",
 					zap.String("client", c.cfg.ClientName),
@@ -703,7 +724,15 @@ func (c *Client) watchReceiverChannel(ctx context.Context, idx int, ch *amqp.Cha
 // re-arms the returns watcher). Returns an error if the connection is no
 // longer available, in which case the caller should defer to the
 // connection-level reconnect loop.
-func (c *Client) recoverSenderChannel(idx int) (*amqp.Channel, error) {
+//
+// A cancelled ctx means Stop is under way, so the recovery gives up rather than
+// open a channel the teardown would close straight away. It checks before the
+// open and again after it, before the channel reaches the sender.
+func (c *Client) recoverSenderChannel(ctx context.Context, idx int) (*amqp.Channel, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	c.mu.Lock()
 	conn := c.conn
 	connected := c.connected
@@ -719,6 +748,10 @@ func (c *Client) recoverSenderChannel(idx int) (*amqp.Channel, error) {
 	ch, err := conn.Channel()
 	if err != nil {
 		return nil, fmt.Errorf("open new sender channel: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = ch.Close()
+		return nil, err
 	}
 
 	c.senders[idx].SetChannel(ch)

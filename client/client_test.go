@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/tsarna/vinculum-rabbitmq/receiver"
 	"github.com/tsarna/vinculum-rabbitmq/sender"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
 
@@ -456,9 +459,19 @@ func TestRecoverSenderChannel_FailsWhenNotConnected(t *testing.T) {
 	c := NewClient(Config{ClientName: "x"})
 	// senders nil + not connected → should fail fast without panicking on
 	// the senders slice index because we bail out before touching it.
-	_, err := c.recoverSenderChannel(0)
+	_, err := c.recoverSenderChannel(context.Background(), 0)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "connection is not currently established")
+}
+
+// Stop cancels the life context before it tears anything down, so a recovery
+// that sees it cancelled opens no channel for the teardown to close.
+func TestRecoverSenderChannel_GivesUpOnceStopping(t *testing.T) {
+	c := NewClient(Config{ClientName: "x"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.recoverSenderChannel(ctx, 0)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestRecoverReceiverChannel_FailsWhenNotConnected(t *testing.T) {
@@ -688,4 +701,80 @@ func TestLifecycle_NilHooksAreSafe(t *testing.T) {
 
 	require.NotPanics(t, func() { c.handleDisconnect(context.Background()) })
 	require.NotPanics(t, func() { _ = c.Stop() })
+}
+
+// A sender watcher that is part-way through a channel recovery when Stop
+// cancels the life context still finishes it, and logs as it goes. Stop must
+// wait for that: a host's logger may be gone once Stop returns, and under
+// zaptest it is the test's *testing.T, which made this a -race failure (#12).
+//
+// The watcher is held inside its first recovery log line, so it is still in
+// the recovery path when Stop runs whatever the scheduling.
+func TestStopWaitsForASenderChannelRecovery(t *testing.T) {
+	broker := newFakeBroker(t)
+	core, logs := observer.New(zap.InfoLevel)
+
+	inRecovery := make(chan struct{})
+	release := make(chan struct{})
+	var stopped atomic.Bool
+	var loggedAfterStop atomic.Value
+	var holdOnce sync.Once
+	hook := zap.Hooks(func(e zapcore.Entry) error {
+		if stopped.Load() {
+			loggedAfterStop.CompareAndSwap(nil, e.Message)
+		}
+		if e.Message == "rabbitmq client: sender channel closed; attempting recovery" {
+			holdOnce.Do(func() {
+				close(inRecovery)
+				<-release
+			})
+		}
+		return nil
+	})
+
+	s, err := sender.NewSender().WithClientName("x").Build()
+	require.NoError(t, err)
+	c := NewClient(Config{
+		ClientName:        "x",
+		Brokers:           []string{broker.url()},
+		Logger:            zap.New(core, hook),
+		ConnectionTimeout: 100 * time.Millisecond,
+		ReconnectBackoff:  func(int) time.Duration { return 10 * time.Millisecond },
+	})
+	c.AddSender(s)
+	require.NoError(t, c.Start(context.Background()))
+	t.Cleanup(func() { _ = c.Stop() })
+	require.Eventually(t, c.IsConnected, 2*time.Second, 5*time.Millisecond)
+
+	broker.closeChannel(1, amqp.PreconditionFailed) // the sender's channel
+	select {
+	case <-inRecovery:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the sender's watcher never started a recovery")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		_ = c.Stop()
+		stopped.Store(true)
+		close(stopDone)
+	}()
+	// Long enough for an unjoined Stop to have returned: with the watcher held,
+	// nothing else is left for it to wait on.
+	select {
+	case <-stopDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return once the recovery was released")
+	}
+
+	// The watcher, if Stop left it running, logs its recovery's outcome next.
+	time.Sleep(100 * time.Millisecond)
+	assert.Nil(t, loggedAfterStop.Load(), "a sender watcher logged after Stop returned")
+	assert.Zero(t, logs.FilterMessageSnippet("sender channel recovery failed").Len(),
+		"a recovery cut short by Stop was reported as a failure")
 }

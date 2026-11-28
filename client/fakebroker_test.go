@@ -11,8 +11,8 @@ import (
 )
 
 // fakeBroker speaks just enough AMQP 0-9-1 to take a real amqp091-go connection
-// through the handshake, open channels, and close the connection from the
-// broker's side. It exists so the client's goroutines can be driven through
+// through the handshake, open channels, close a channel or the connection from
+// the broker's side, and answer the client's own connection close. It exists so the client's goroutines can be driven through
 // their real code paths without a RabbitMQ. It accepts one connection.
 type fakeBroker struct {
 	t  *testing.T
@@ -63,10 +63,18 @@ func (b *fakeBroker) serve() {
 			b.send(0, method(10, 30, u16(0), u32(131072), u16(0))) // tune: no heartbeat
 		case class == 10 && id == 40: // connection.open
 			b.send(0, method(10, 41, shortstr("")))
+		case class == 10 && id == 50: // connection.close from the client
+			b.send(0, method(10, 51))
+			return
 		case class == 20 && id == 10: // channel.open
 			b.send(ch, method(20, 11, longstr("")))
 		}
 	}
+}
+
+// closeChannel closes channel ch from the broker's side with code.
+func (b *fakeBroker) closeChannel(ch uint16, code uint16) {
+	b.send(ch, method(20, 40, u16(code), shortstr("test"), u16(0), u16(0)))
 }
 
 // closeConnection closes the connection from the broker's side with code.
