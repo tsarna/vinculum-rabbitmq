@@ -26,7 +26,9 @@ name: vinculum-rabbitmq-ci
 services:
   rabbitmq:
     # -management, because the tests close the client's connection through the
-    # management API to make the broker send a real 320 CONNECTION_FORCED.
+    # management API to make the broker send a real 320 CONNECTION_FORCED. The
+    # image enables the Prometheus plugin too, which is where they find
+    # channels.
     image: rabbitmq:4-management
     # Fixed, because the node name is rabbit@$HOSTNAME and a random one makes
     # the log harder to read across runs.
@@ -34,6 +36,7 @@ services:
     ports:
       - "127.0.0.1:5672:5672" # amqp
       - "127.0.0.1:15672:15672" # management API
+      - "127.0.0.1:15692:15692" # Prometheus metrics
     volumes:
       - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
       - ./rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
