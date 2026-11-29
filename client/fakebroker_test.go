@@ -32,6 +32,22 @@ type fakeBroker struct {
 	holdOpens bool
 	opened    chan uint16
 	release   chan struct{}
+
+	// holdConsumes, when set, holds the reply to every basic.consume until
+	// releaseConsumes is closed, and reports each held channel on consuming.
+	holdConsumes    bool
+	consuming       chan uint16
+	releaseConsumes chan struct{}
+
+	// holdCancels, when set, holds the reply to every basic.cancel until
+	// releaseCancels is closed, and reports each held channel on cancels. A
+	// channel.close behind a held cancel is reported on closingHeld and
+	// answered after it, so replies stay in order as a broker sends them.
+	holdCancels    bool
+	cancels        chan uint16
+	closingHeld    chan uint16
+	releaseCancels chan struct{}
+	heldCancels    sync.WaitGroup
 }
 
 func newFakeBroker(t *testing.T) *fakeBroker {
@@ -43,6 +59,12 @@ func newFakeBroker(t *testing.T) *fakeBroker {
 		ln:      ln,
 		opened:  make(chan uint16, 8),
 		release: make(chan struct{}),
+
+		consuming:       make(chan uint16, 8),
+		releaseConsumes: make(chan struct{}),
+		cancels:         make(chan uint16, 8),
+		closingHeld:     make(chan uint16, 8),
+		releaseCancels:  make(chan struct{}),
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go b.serve()
@@ -116,6 +138,16 @@ func (b *fakeBroker) handle(conn net.Conn) {
 				b.send(ch, method(20, 11, longstr("")))
 			}()
 		case class == 20 && id == 40: // channel.close from the client
+			b.mu.Lock()
+			hold := b.holdCancels
+			b.mu.Unlock()
+			if hold {
+				select {
+				case b.closingHeld <- ch:
+				default:
+				}
+				b.heldCancels.Wait()
+			}
 			b.send(ch, method(20, 41))
 		case class == 50 && id == 10: // queue.declare, active or passive
 			b.send(ch, method(50, 11, shortstr("q"), u32(0), u32(0)))
@@ -127,10 +159,39 @@ func (b *fakeBroker) handle(conn net.Conn) {
 			b.mu.Lock()
 			b.consumers[ch] = tag
 			b.consumes++
+			hold := b.holdConsumes
 			b.mu.Unlock()
-			b.send(ch, method(60, 21, shortstr(tag)))
+			if !hold {
+				b.send(ch, method(60, 21, shortstr(tag)))
+				continue
+			}
+			select {
+			case b.consuming <- ch:
+			default:
+			}
+			go func() {
+				<-b.releaseConsumes
+				b.send(ch, method(60, 21, shortstr(tag)))
+			}()
 		case class == 60 && id == 30: // basic.cancel: tag, no-wait
-			b.send(ch, method(60, 31, shortstr(readShortstr(args))))
+			tag := readShortstr(args)
+			b.mu.Lock()
+			hold := b.holdCancels
+			b.mu.Unlock()
+			if !hold {
+				b.send(ch, method(60, 31, shortstr(tag)))
+				continue
+			}
+			select {
+			case b.cancels <- ch:
+			default:
+			}
+			b.heldCancels.Add(1)
+			go func() {
+				defer b.heldCancels.Done()
+				<-b.releaseCancels
+				b.send(ch, method(60, 31, shortstr(tag)))
+			}()
 		}
 	}
 }

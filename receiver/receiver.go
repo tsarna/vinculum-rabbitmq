@@ -306,9 +306,15 @@ func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
 		// and a consumer left on it would hold its prefetch unacknowledged
 		// until the connection closes. A cancel that fails leaves the same
 		// thing, and they are redelivered then.
-		cancelErr := ch.Cancel(tag, false)
+		//
+		// Bounded by ctx for the reason Drain's is: the client's Stop waits
+		// for this Start before it closes the connection, and closing it is
+		// what would end a cancel the broker never answers. ctx is the life
+		// context that Stop cancels first. A cancel that timed out is not
+		// confirmed, the same as one that failed.
+		timedOut, cancelErr := cancelConsumer(ctx, ch, tag)
 		if r.ackMode == AckNone {
-			r.reportDiscarded(deliveries, cancelErr == nil)
+			r.reportDiscarded(deliveries, cancelErr == nil && !timedOut)
 		}
 		return err
 	}
@@ -325,6 +331,22 @@ func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
 
 	go r.runLoop(readCtx, workCtx, deliveries, done)
 	return nil
+}
+
+// cancelConsumer withdraws the consumer tag from ch, giving up when ctx ends
+// first. basic.cancel waits for basic.cancel-ok with no deadline of its own, so
+// against a broker that has stopped answering it returns only when the
+// heartbeat reader gives up, or never with heartbeats disabled. timedOut reports
+// that ctx ended first; the cancel may still land afterwards.
+func cancelConsumer(ctx context.Context, ch channel, tag string) (timedOut bool, err error) {
+	sent := make(chan error, 1) // buffered: the goroutine outlives a timeout
+	go func() { sent <- ch.Cancel(tag, false) }()
+	select {
+	case err = <-sent:
+		return false, err
+	case <-ctx.Done():
+		return true, nil
+	}
 }
 
 // ErrDrained is wrapped by the error Start returns for a receiver that has been
@@ -474,13 +496,7 @@ func (r *RMQReceiver) Drain(ctx context.Context) error {
 	var cancelErr error
 	var timedOut bool
 	if ch != nil {
-		sent := make(chan error, 1) // buffered: the goroutine outlives a timeout
-		go func() { sent <- ch.Cancel(tag, false) }()
-		select {
-		case cancelErr = <-sent:
-		case <-ctx.Done():
-			timedOut = true
-		}
+		timedOut, cancelErr = cancelConsumer(ctx, ch, tag)
 	}
 	if ch == nil || cancelErr != nil || timedOut {
 		// No consumer to withdraw, or the broker could not be told, or it was

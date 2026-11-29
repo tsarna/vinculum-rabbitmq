@@ -1051,3 +1051,60 @@ func TestAReconnectDoesNotStartASecondLoopBehindAStuckRecovery(t *testing.T) {
 	stopReturns(t, c, 3*time.Second)
 	assert.Equal(t, 1, broker.consumeCalls(), "the reconnect consumed again after the drain")
 }
+
+// A drain that lands while the connect path's Start is registering the consumer
+// makes Start withdraw it again. Stop waits for the connect goroutine before it
+// closes anything, so a basic.cancel the broker is slow to answer must give up
+// on the life context Stop cancels first, rather than hold Stop back from the
+// closes (#19). The broker answers the cancel only once Stop has reached them.
+func TestStopDoesNotWaitOnARefusedStartsCancel(t *testing.T) {
+	broker := newFakeBroker(t)
+	broker.mu.Lock()
+	broker.holdConsumes = true
+	broker.holdCancels = true
+	broker.mu.Unlock()
+
+	r, err := receiver.NewReceiver().WithClientName("x").WithQueue("q").WithSubscriber(&noopSubscriber{}).Build()
+	require.NoError(t, err)
+	c := NewClient(Config{
+		ClientName:        "x",
+		Brokers:           []string{broker.url()},
+		Logger:            zap.NewNop(),
+		ConnectionTimeout: time.Second,
+		ReconnectBackoff:  func(int) time.Duration { return 10 * time.Millisecond },
+	})
+	c.AddReceiver(r)
+	require.NoError(t, c.Start(context.Background()))
+	t.Cleanup(func() { _ = c.Stop() })
+	var release sync.Once
+	releaseCancels := func() { release.Do(func() { close(broker.releaseCancels) }) }
+	t.Cleanup(releaseCancels)
+
+	select {
+	case <-broker.consuming:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the receiver never registered its consumer")
+	}
+	require.NoError(t, c.Drain(context.Background()), "nothing was consuming yet, so the drain is clean")
+	close(broker.releaseConsumes)
+
+	select {
+	case <-broker.cancels:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refused Start never withdrew its consumer")
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Stop() }()
+	select {
+	case <-broker.closingHeld:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop waited on the refused Start's basic.cancel instead of closing the channel")
+	}
+	releaseCancels()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop hung")
+	}
+}

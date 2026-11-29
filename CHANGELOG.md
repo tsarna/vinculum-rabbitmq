@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A refused `Start` no longer holds up `Client.Stop` on an unanswered
+  `basic.cancel`.** When a `Drain` lands while `Start` is registering the
+  consumer, `Start` withdraws it again, and that `basic.cancel` waited for the
+  broker's reply with no deadline. `Client.Stop` waits for the connect path's
+  `Start` before it closes anything, so a broker that stopped answering held
+  `Stop` until the heartbeat reader gave up, or forever with heartbeats
+  disabled. The cancel now gives up when `Start`'s context ends, which is the
+  life context `Stop` cancels first, as `Drain`'s cancel already did. Under
+  `AckNone`, a cancel that timed out counts as unconfirmed when logging the
+  discarded deliveries (#19).
+
 ## [0.11.0] - 2026-11-28
 
 ### Fixed
