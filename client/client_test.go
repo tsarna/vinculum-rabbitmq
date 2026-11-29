@@ -1118,6 +1118,25 @@ func TestStopIsBoundedAgainstASilentBroker(t *testing.T) {
 	stopReturns(t, c, 2*time.Second)
 }
 
+// A broker that has stopped answering but still heartbeats pushes amqp091-go's
+// read deadline back with every heartbeat. Without a deadline those cannot
+// extend, Stop waits past the close timeout until the client's own next
+// heartbeat fails to write, up to half the heartbeat interval later.
+func TestStopIsBoundedAgainstABrokerThatOnlyHeartbeats(t *testing.T) {
+	broker := newFakeBroker(t)
+	broker.mu.Lock()
+	broker.heartbeats = true
+	broker.mu.Unlock()
+	c := closeTimeoutClient(t, broker, 200*time.Millisecond)
+	require.Eventually(t, c.IsConnected, 2*time.Second, 5*time.Millisecond)
+
+	broker.mu.Lock()
+	broker.silent = true
+	broker.mu.Unlock()
+
+	stopReturns(t, c, 2*time.Second)
+}
+
 // A Stop that lands while the connect path is waiting on the broker mid-setup
 // cannot wait for that setup forever: once the close timeout has passed, the
 // connection is closed under it.

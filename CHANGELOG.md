@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`CloseTimeout` is a hard bound on `Client.Stop`, even against a broker
+  that still heartbeats.** amqp091-go pushes the socket's read deadline back
+  on every frame the broker sends, so a broker that kept heartbeating but
+  never answered `connection.close` held `Stop` past `CloseTimeout`, until the
+  client's own next heartbeat failed to write: up to half the heartbeat
+  interval (5s by default) later. The client now wraps each connection's
+  socket so that, once `Stop` sets the close deadline, nothing can extend it.
+
 ## [0.12.0] - 2026-11-29
 
 ### Added

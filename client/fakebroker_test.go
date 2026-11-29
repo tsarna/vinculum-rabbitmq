@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -47,6 +48,10 @@ type fakeBroker struct {
 	// silent, when set, answers nothing at all, as a broker that has stopped
 	// responding does not, while still reading what the client sends.
 	silent bool
+
+	// heartbeats, when set, negotiates a 10s heartbeat and sends heartbeat
+	// frames every 100ms for as long as the connection lasts, silent or not.
+	heartbeats bool
 }
 
 func newFakeBroker(t *testing.T) *fakeBroker {
@@ -92,6 +97,11 @@ func (b *fakeBroker) handle(conn net.Conn) {
 	b.mu.Lock()
 	b.conn = conn
 	b.consumers = map[uint16]string{}
+	heartbeat := uint16(0)
+	if b.heartbeats {
+		heartbeat = 10
+		go b.heartbeat(conn)
+	}
 	b.mu.Unlock()
 
 	if _, err := io.ReadFull(conn, make([]byte, 8)); err != nil { // protocol header
@@ -116,7 +126,7 @@ func (b *fakeBroker) handle(conn net.Conn) {
 		}
 		switch {
 		case class == 10 && id == 11: // connection.start-ok
-			b.send(0, method(10, 30, u16(0), u32(131072), u16(0))) // tune: no heartbeat
+			b.send(0, method(10, 30, u16(0), u32(131072), u16(heartbeat))) // tune
 		case class == 10 && id == 40: // connection.open
 			b.send(0, method(10, 41, shortstr("")))
 		case class == 10 && id == 50: // connection.close from the client
@@ -178,6 +188,17 @@ func (b *fakeBroker) handle(conn net.Conn) {
 				continue
 			}
 			b.send(ch, method(60, 31, shortstr(readShortstr(args))))
+		}
+	}
+}
+
+func (b *fakeBroker) heartbeat(conn net.Conn) {
+	for range time.Tick(100 * time.Millisecond) {
+		b.mu.Lock()
+		_, err := conn.Write(frameOf(8, 0, nil))
+		b.mu.Unlock()
+		if err != nil {
+			return
 		}
 	}
 }
