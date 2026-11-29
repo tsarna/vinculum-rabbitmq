@@ -556,6 +556,15 @@ func (r *RMQReceiver) awaitLoopTakenElsewhere(ctx context.Context) error {
 	select {
 	case <-done:
 		return nil
+	case <-r.gaveUp:
+		// Another drain's deadline passed first. Waiting on past it would be
+		// the second chance the check above refuses a drain that arrives later.
+		select {
+		case <-done:
+			return nil
+		default:
+		}
+		return fmt.Errorf("rabbitmq receiver: still delivering for queue %q", r.queue)
 	case <-ctx.Done():
 		// Both may be ready at once, and a delivery that finished at the
 		// deadline was handled, so it is not a timeout.

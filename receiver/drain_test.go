@@ -999,3 +999,35 @@ func TestASecondStopReturnsAfterTheEpochHasMoved(t *testing.T) {
 	assert.Equal(t, before+1, r.epoch.Load(), "the second Stop returned before the epoch moved")
 	require.NoError(t, <-first)
 }
+
+// Two drains waiting on the same stuck delivery, one with a deadline and one
+// without. Once the first gives up, the second stops waiting too, as a drain
+// arriving after the timeout would.
+func TestAnOverlappingDrainGivesUpWithTheFirst(t *testing.T) {
+	b := newBlocker()
+	r, fc, a := drainFixture(t, AckAfterHandling, b)
+	defer close(b.release)
+
+	require.True(t, deliver(fc, a, "stuck", 1))
+	<-b.entered
+	stopped := stopInBackground(t, r)
+
+	unbounded := make(chan error, 1)
+	go func() { unbounded <- r.Drain(context.Background()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, r.Drain(ctx), context.DeadlineExceeded)
+
+	select {
+	case err := <-unbounded:
+		assert.Error(t, err, "the drain reported success with a delivery still running")
+	case <-time.After(2 * time.Second):
+		t.Fatal("a drain kept waiting on a delivery another drain had given up on")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the Stop kept waiting after the drain gave up")
+	}
+}
