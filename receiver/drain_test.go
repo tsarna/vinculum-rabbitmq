@@ -12,9 +12,9 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	bus "github.com/tsarna/vinculum-bus"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
-	bus "github.com/tsarna/vinculum-bus"
 )
 
 // drainFixture starts a receiver against a fake channel whose delivery channel
