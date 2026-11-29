@@ -9,15 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A stuck delivery can no longer hang shutdown, or be reported drained.**
+  Four goroutines stop a receiver — a channel recovery, the reconnect loop,
+  `Client.Drain` and `Client.Stop` — and a `Stop` or `Drain` that found the
+  loop already taken by another `Stop` returned at once. A `Drain` landing
+  while a recovery's `Stop` waited on a stuck delivery reported a clean
+  drain; a stuck delivery behind a forced connection close hung
+  `Client.Stop` even after a timed-out drain; and a reconnect could start a
+  second delivery loop over the first. Now every `Stop` waits on the one live
+  loop, whichever `Stop` took it, until it finishes or a drain's deadline has
+  passed, and a `Drain` that finds the loop taken waits for it under its own
+  deadline. A second `Stop` returns only after the first has retired the old
+  loop's delivery tags, so a restart that follows is not retired with them.
+  `Client.Stop` now joins the receiver channel watchers as well as the
+  sender ones (#2, findings 1–3).
+
+  **Changed:** a plain `Stop` with no `Drain` before it waits for the delivery
+  in flight, however long it runs — including behind a channel recovery,
+  where it used to return by leaving the recovery running. The bounded
+  shutdown is `Drain(ctx)` then `Stop`.
+
 - **`Client.Stop` waits for the sender channel watchers.** A watcher already
   part-way through a channel recovery when `Stop` cancelled the life context
   finished that recovery after `Stop` had returned, and logged its outcome —
   under `zaptest`, through a `*testing.T` that had already finished, which the
   race detector reports. `Stop` now joins them once the connection is closed,
   and a recovery that finds the client stopping gives up without opening a
-  channel or reporting a failure. The receiver channel watchers are still not
-  joined: their recovery waits on a delivery in flight, and joining them waits
-  on the receiver lifecycle work in #2.
+  channel or reporting a failure.
 
 - **A drain that lands while a receiver is starting is not undone.** `Start`
   checked for a drain before it registered the consumer and not after, so a

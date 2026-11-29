@@ -530,11 +530,9 @@ func TestForcedConnectionCloseIsLeftToTheReconnectLoop(t *testing.T) {
 	s, err := sender.NewSender().WithClientName("x").Build()
 	require.NoError(t, err)
 	c := NewClient(Config{
-		ClientName: "x",
-		Brokers:    []string{broker.url()},
-		Logger:     zap.New(core),
-		// The fake broker takes one connection, so a redial only has its
-		// handshake timeout to end it.
+		ClientName:        "x",
+		Brokers:           []string{broker.url()},
+		Logger:            zap.New(core),
 		ConnectionTimeout: 100 * time.Millisecond,
 		ReconnectBackoff:  func(int) time.Duration { return 10 * time.Millisecond },
 	})
@@ -839,4 +837,217 @@ func TestRecoverReceiverChannel_GivesUpOnceStopping(t *testing.T) {
 	cancel()
 	_, err := c.recoverReceiverChannel(ctx, 0)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// stuckSubscriber takes a delivery and does not return until released,
+// ignoring its context the way a stuck action would.
+type stuckSubscriber struct {
+	bus.BaseSubscriber
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newStuckSubscriber(t *testing.T) *stuckSubscriber {
+	s := &stuckSubscriber{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	t.Cleanup(func() { close(s.release) })
+	return s
+}
+
+func (s *stuckSubscriber) OnEvent(context.Context, string, any, map[string]string) error {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return nil
+}
+
+// receiverClient starts a client with one receiver on a fake broker, and
+// returns once it is connected with a delivery stuck in sub.
+func receiverClient(t *testing.T, broker *fakeBroker, logger *zap.Logger, sub bus.Subscriber) *Client {
+	t.Helper()
+	r, err := receiver.NewReceiver().WithClientName("x").WithQueue("q").WithSubscriber(sub).Build()
+	require.NoError(t, err)
+	c := NewClient(Config{
+		ClientName:        "x",
+		Brokers:           []string{broker.url()},
+		Logger:            logger,
+		ConnectionTimeout: time.Second,
+		ReconnectBackoff:  func(int) time.Duration { return 10 * time.Millisecond },
+	})
+	c.AddReceiver(r)
+	require.NoError(t, c.Start(context.Background()))
+	t.Cleanup(func() { _ = c.Stop() })
+	require.Eventually(t, c.IsConnected, 2*time.Second, 5*time.Millisecond)
+	return c
+}
+
+// stopReturns runs c.Stop and fails the test if it has not returned by limit.
+func stopReturns(t *testing.T, c *Client, limit time.Duration) {
+	t.Helper()
+	stopped := make(chan struct{})
+	go func() {
+		_ = c.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(limit):
+		t.Fatal("Stop hung")
+	}
+}
+
+// A receiver watcher that is part-way through a channel recovery when Stop
+// cancels the life context finishes it, and logs as it goes. Stop must wait for
+// it, as it waits for a sender watcher (#12): a host's logger may be gone once
+// Stop returns.
+//
+// The watcher is held inside its first recovery log line, so it is still in
+// the recovery path when Stop runs whatever the scheduling.
+func TestStopWaitsForAReceiverChannelRecovery(t *testing.T) {
+	broker := newFakeBroker(t)
+	core, _ := observer.New(zap.InfoLevel)
+
+	inRecovery := make(chan struct{})
+	release := make(chan struct{})
+	var stopped atomic.Bool
+	var loggedAfterStop atomic.Value
+	var holdOnce sync.Once
+	hook := zap.Hooks(func(e zapcore.Entry) error {
+		if stopped.Load() {
+			loggedAfterStop.CompareAndSwap(nil, e.Message)
+		}
+		if e.Message == "rabbitmq client: receiver channel closed; attempting recovery" {
+			holdOnce.Do(func() {
+				close(inRecovery)
+				<-release
+			})
+		}
+		return nil
+	})
+	c := receiverClient(t, broker, zap.New(core, hook), &noopSubscriber{})
+
+	broker.closeChannel(1, amqp.PreconditionFailed) // the receiver's channel
+	select {
+	case <-inRecovery:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the receiver's watcher never started a recovery")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		_ = c.Stop()
+		stopped.Store(true)
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned with a receiver watcher still inside its recovery")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return once the recovery was released")
+	}
+	assert.Nil(t, loggedAfterStop.Load(), "a receiver watcher logged after Stop returned")
+}
+
+// A stuck action must not be able to hang shutdown through either goroutine
+// Stop joins. Both the channel watcher's recovery and the reconnect loop stop
+// the receiver on their own goroutine, and that Stop waits on the delivery. A
+// delivery that never returns is exactly what makes a broker close the channel
+// (consumer_timeout, 406), and a forced close (320) can land at any time. A
+// shutdown's Drain has to notice the delivery and time out on it rather than
+// report a clean drain, and Stop has to return once it has.
+//
+// Which of the drain and the receiver Stop reaches the loop first does not
+// matter: either way the other finds it and waits under the drain's deadline.
+func TestStopDoesNotHangBehindAStopWaitingOnAStuckDelivery(t *testing.T) {
+	tests := []struct {
+		name  string
+		close func(*fakeBroker)
+		log   string
+	}{
+		{
+			name:  "channel recovery",
+			close: func(b *fakeBroker) { b.closeChannel(1, amqp.PreconditionFailed) },
+			log:   "rabbitmq client: receiver channel closed; attempting recovery",
+		},
+		{
+			name:  "reconnect",
+			close: func(b *fakeBroker) { b.closeConnection(amqp.ConnectionForced) },
+			log:   "rabbitmq client: connection closed; reconnecting",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			broker := newFakeBroker(t)
+			core, logs := observer.New(zap.InfoLevel)
+			stuck := newStuckSubscriber(t)
+			c := receiverClient(t, broker, zap.New(core), stuck)
+
+			broker.deliver(1, "a.b", "stuck")
+			select {
+			case <-stuck.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the delivery never reached the subscriber")
+			}
+
+			tt.close(broker)
+			require.Eventually(t, func() bool { return logs.FilterMessage(tt.log).Len() == 1 },
+				2*time.Second, 5*time.Millisecond)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			assert.ErrorIs(t, c.Drain(ctx), context.DeadlineExceeded,
+				"the drain reported success with a delivery still running")
+
+			stopReturns(t, c, 3*time.Second)
+		})
+	}
+}
+
+// A channel recovery is waiting on a stuck delivery when the connection drops.
+// The reconnect loop's Stop has to wait on the same loop rather than return at
+// once: otherwise the reconnect registers a second consumer while the first
+// loop is alive, a shutdown's Drain drains only the idle new one and reports
+// success, and the Stop joining the recovery hangs on the old one.
+func TestAReconnectDoesNotStartASecondLoopBehindAStuckRecovery(t *testing.T) {
+	broker := newFakeBroker(t)
+	core, logs := observer.New(zap.InfoLevel)
+	stuck := newStuckSubscriber(t)
+	c := receiverClient(t, broker, zap.New(core), stuck)
+	require.Equal(t, 1, broker.consumeCalls())
+
+	broker.deliver(1, "a.b", "stuck")
+	select {
+	case <-stuck.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the delivery never reached the subscriber")
+	}
+
+	broker.closeChannel(1, amqp.PreconditionFailed)
+	require.Eventually(t, func() bool {
+		return logs.FilterMessage("rabbitmq client: receiver channel closed; attempting recovery").Len() == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	broker.closeConnection(amqp.ConnectionForced)
+	require.Eventually(t, func() bool {
+		return logs.FilterMessage("rabbitmq client: connection closed; reconnecting").Len() == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Long enough for a reconnect that did not wait to have registered its
+	// consumer: the fake broker answers at once.
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, 1, broker.consumeCalls(),
+		"a second consumer was registered while the first loop was still delivering")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, c.Drain(ctx), context.DeadlineExceeded,
+		"the drain reported success with a delivery still running")
+
+	stopReturns(t, c, 3*time.Second)
+	assert.Equal(t, 1, broker.consumeCalls(), "the reconnect consumed again after the drain")
 }

@@ -883,3 +883,119 @@ func TestStartRefusedUnderAckNoneLogsWhatItDiscarded(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, int64(2), entries[0].ContextMap()["discarded"])
 }
+
+// stopInBackground stops r off the test goroutine, the way the client's channel
+// recovery does, and returns once that Stop has taken charge of the loop.
+func stopInBackground(t *testing.T, r *RMQReceiver) <-chan error {
+	t.Helper()
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.Stop() }()
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.stopWork == nil
+	}, 2*time.Second, time.Millisecond, "the background Stop never took the loop")
+	return stopped
+}
+
+// A channel recovery can be part-way through stopping a receiver, waiting on a
+// stuck delivery, when the shutdown's Drain arrives. The drain finds the loop
+// already taken, and must not report a clean drain for a delivery that is still
+// running — nor may that Stop go on waiting once the drain has given up, or the
+// goroutine it runs on holds up the client's Stop forever.
+func TestADrainBoundsAStopAlreadyWaitingOnAStuckDelivery(t *testing.T) {
+	b := newBlocker()
+	r, fc, a := drainFixture(t, AckAfterHandling, b)
+	defer close(b.release)
+
+	require.True(t, deliver(fc, a, "stuck", 1))
+	<-b.entered
+	stopped := stopInBackground(t, r)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, r.Drain(ctx), context.DeadlineExceeded,
+		"the drain reported success with a delivery still running")
+
+	select {
+	case err := <-stopped:
+		assert.Error(t, err, "stopping past a running delivery should say so")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the Stop kept waiting on a delivery the drain had given up on")
+	}
+	assert.Error(t, r.Drain(context.Background()),
+		"a later drain should report the timeout straight away, not wait again")
+}
+
+// The same arrangement, with a delivery that finishes inside the deadline: the
+// drain waits for it and both report cleanly.
+func TestADrainWaitsForADeliveryAStopIsAlreadyWaitingOn(t *testing.T) {
+	b := newBlocker()
+	r, fc, a := drainFixture(t, AckAfterHandling, b)
+
+	require.True(t, deliver(fc, a, "slow", 1))
+	<-b.entered
+	stopped := stopInBackground(t, r)
+
+	time.AfterFunc(100*time.Millisecond, func() { close(b.release) })
+	require.NoError(t, drained(t, r))
+	assert.NotNil(t, b.errAfterRelease.Load(),
+		"the drain returned before the delivery it was waiting for had finished")
+	assert.NoError(t, <-stopped)
+}
+
+// Two Stops at once: a channel recovery's, waiting on a stuck delivery, and the
+// reconnect loop's. The second must wait on the same loop rather than return,
+// or the reconnect starts a second loop while the first is alive and a later
+// drain drains only the idle one. Once a drain has given up, both return.
+func TestASecondStopWaitsOnTheLoopTheFirstTook(t *testing.T) {
+	b := newBlocker()
+	r, fc, a := drainFixture(t, AckAfterHandling, b)
+	defer close(b.release)
+
+	require.True(t, deliver(fc, a, "stuck", 1))
+	<-b.entered
+	first := stopInBackground(t, r)
+
+	second := make(chan error, 1)
+	go func() { second <- r.Stop() }()
+	select {
+	case <-second:
+		t.Fatal("the second Stop returned with the first loop still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, r.Drain(ctx), context.DeadlineExceeded)
+
+	for name, ch := range map[string]<-chan error{"first": first, "second": second} {
+		select {
+		case err := <-ch:
+			assert.Error(t, err, "%s Stop: stopping past a running delivery should say so", name)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("the %s Stop kept waiting after the drain gave up", name)
+		}
+	}
+}
+
+// A second Stop returns only once the first has retired the old loop's tags.
+// Its caller may start the receiver again at once, and an epoch moved after
+// that would retire the new loop's tags instead.
+func TestASecondStopReturnsAfterTheEpochHasMoved(t *testing.T) {
+	b := newBlocker()
+	r, fc, a := drainFixture(t, AckAfterHandling, b)
+
+	require.True(t, deliver(fc, a, "slow", 1))
+	<-b.entered
+	before := r.epoch.Load()
+	first := stopInBackground(t, r)
+
+	second := make(chan error, 1)
+	go func() { second <- r.Stop() }()
+	time.AfterFunc(50*time.Millisecond, func() { close(b.release) })
+
+	require.NoError(t, <-second)
+	assert.Equal(t, before+1, r.epoch.Load(), "the second Stop returned before the epoch moved")
+	require.NoError(t, <-first)
+}

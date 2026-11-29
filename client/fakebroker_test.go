@@ -11,22 +11,39 @@ import (
 )
 
 // fakeBroker speaks just enough AMQP 0-9-1 to take a real amqp091-go connection
-// through the handshake, open channels, close a channel or the connection from
-// the broker's side, and answer the client's own connection close. It exists so the client's goroutines can be driven through
-// their real code paths without a RabbitMQ. It accepts one connection.
+// through the handshake, open channels, declare a queue, register and withdraw
+// a consumer, push a delivery to it, close a channel or the connection from the
+// broker's side, and answer the client's own closes. It exists so the client's
+// goroutines can be driven through their real code paths without a RabbitMQ.
+//
+// It serves one connection at a time, and accepts the next once the current
+// one has gone, so a reconnect has somewhere to land.
 type fakeBroker struct {
 	t  *testing.T
 	ln net.Listener
 
-	mu   sync.Mutex
-	conn net.Conn
+	mu        sync.Mutex
+	conn      net.Conn
+	consumers map[uint16]string // channel → consumer tag, on the current connection
+	consumes  int               // basic.consume calls, across every connection
+
+	// holdOpens, when set, holds the reply to every channel.open until release
+	// is closed, and reports each held channel on opened.
+	holdOpens bool
+	opened    chan uint16
+	release   chan struct{}
 }
 
 func newFakeBroker(t *testing.T) *fakeBroker {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	b := &fakeBroker{t: t, ln: ln}
+	b := &fakeBroker{
+		t:       t,
+		ln:      ln,
+		opened:  make(chan uint16, 8),
+		release: make(chan struct{}),
+	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go b.serve()
 	return b
@@ -34,15 +51,29 @@ func newFakeBroker(t *testing.T) *fakeBroker {
 
 func (b *fakeBroker) url() string { return "amqp://" + b.ln.Addr().String() + "/" }
 
+func (b *fakeBroker) consumeCalls() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.consumes
+}
+
 func (b *fakeBroker) serve() {
-	conn, err := b.ln.Accept()
-	if err != nil {
-		return
+	for {
+		conn, err := b.ln.Accept()
+		if err != nil {
+			return
+		}
+		b.t.Cleanup(func() { _ = conn.Close() })
+		b.handle(conn)
 	}
+}
+
+func (b *fakeBroker) handle(conn net.Conn) {
+	defer conn.Close()
 	b.mu.Lock()
 	b.conn = conn
+	b.consumers = map[uint16]string{}
 	b.mu.Unlock()
-	b.t.Cleanup(func() { _ = conn.Close() })
 
 	if _, err := io.ReadFull(conn, make([]byte, 8)); err != nil { // protocol header
 		return
@@ -54,7 +85,7 @@ func (b *fakeBroker) serve() {
 		longstr("en_US"), // locales
 	))
 	for {
-		ch, class, id, ok := readMethod(conn)
+		ch, class, id, args, ok := readMethod(conn)
 		if !ok {
 			return
 		}
@@ -66,8 +97,40 @@ func (b *fakeBroker) serve() {
 		case class == 10 && id == 50: // connection.close from the client
 			b.send(0, method(10, 51))
 			return
+		case class == 10 && id == 51: // connection.close-ok, after the broker's close
+			return
 		case class == 20 && id == 10: // channel.open
-			b.send(ch, method(20, 11, longstr("")))
+			b.mu.Lock()
+			hold := b.holdOpens
+			b.mu.Unlock()
+			if !hold {
+				b.send(ch, method(20, 11, longstr("")))
+				continue
+			}
+			select {
+			case b.opened <- ch:
+			default:
+			}
+			go func() {
+				<-b.release
+				b.send(ch, method(20, 11, longstr("")))
+			}()
+		case class == 20 && id == 40: // channel.close from the client
+			b.send(ch, method(20, 41))
+		case class == 50 && id == 10: // queue.declare, active or passive
+			b.send(ch, method(50, 11, shortstr("q"), u32(0), u32(0)))
+		case class == 60 && id == 10: // basic.qos
+			b.send(ch, method(60, 11))
+		case class == 60 && id == 20: // basic.consume: reserved, queue, tag, ...
+			queueLen := int(args[2])
+			tag := readShortstr(args[2+1+queueLen:])
+			b.mu.Lock()
+			b.consumers[ch] = tag
+			b.consumes++
+			b.mu.Unlock()
+			b.send(ch, method(60, 21, shortstr(tag)))
+		case class == 60 && id == 30: // basic.cancel: tag, no-wait
+			b.send(ch, method(60, 31, shortstr(readShortstr(args))))
 		}
 	}
 }
@@ -82,6 +145,21 @@ func (b *fakeBroker) closeConnection(code uint16) {
 	b.send(0, connectionClose(code, "test"))
 }
 
+// deliver pushes one message to the consumer registered on channel ch.
+func (b *fakeBroker) deliver(ch uint16, routingKey, body string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	deliver := method(60, 60, // basic.deliver
+		shortstr(b.consumers[ch]), u64(1), []byte{0}, shortstr(""), shortstr(routingKey))
+	header := append(u16(60), u16(0)...) // class basic, weight
+	header = append(header, u64(uint64(len(body)))...)
+	header = append(header, u16(0)...) // no properties
+	_, _ = b.conn.Write(append(append(
+		frameOf(1, ch, deliver),
+		frameOf(2, ch, header)...),
+		frameOf(3, ch, []byte(body))...))
+}
+
 func (b *fakeBroker) send(ch uint16, payload []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -91,19 +169,20 @@ func (b *fakeBroker) send(ch uint16, payload []byte) {
 }
 
 // readMethod reads frames until a method frame, returning its channel, class
-// and method ids.
-func readMethod(r io.Reader) (ch, class, id uint16, ok bool) {
+// and method ids, and its arguments.
+func readMethod(r io.Reader) (ch, class, id uint16, args []byte, ok bool) {
 	for {
 		header := make([]byte, 7)
 		if _, err := io.ReadFull(r, header); err != nil {
-			return 0, 0, 0, false
+			return 0, 0, 0, nil, false
 		}
 		body := make([]byte, binary.BigEndian.Uint32(header[3:])+1) // payload + frame end
 		if _, err := io.ReadFull(r, body); err != nil {
-			return 0, 0, 0, false
+			return 0, 0, 0, nil, false
 		}
 		if header[0] == 1 && len(body) >= 5 {
-			return binary.BigEndian.Uint16(header[1:]), binary.BigEndian.Uint16(body), binary.BigEndian.Uint16(body[2:]), true
+			return binary.BigEndian.Uint16(header[1:]), binary.BigEndian.Uint16(body),
+				binary.BigEndian.Uint16(body[2:]), body[4 : len(body)-1], true
 		}
 	}
 }
@@ -122,8 +201,12 @@ func method(class, id uint16, args ...[]byte) []byte {
 }
 
 // frame wraps a method payload in an AMQP method frame on channel ch.
-func frame(ch uint16, payload []byte) []byte {
-	f := []byte{1} // type: method
+func frame(ch uint16, payload []byte) []byte { return frameOf(1, ch, payload) }
+
+// frameOf wraps payload in an AMQP frame of type typ (1 method, 2 content
+// header, 3 content body) on channel ch.
+func frameOf(typ byte, ch uint16, payload []byte) []byte {
+	f := []byte{typ}
 	f = binary.BigEndian.AppendUint16(f, ch)
 	f = binary.BigEndian.AppendUint32(f, uint32(len(payload)))
 	f = append(f, payload...)
@@ -132,6 +215,9 @@ func frame(ch uint16, payload []byte) []byte {
 
 func u16(v uint16) []byte { return binary.BigEndian.AppendUint16(nil, v) }
 func u32(v uint32) []byte { return binary.BigEndian.AppendUint32(nil, v) }
+func u64(v uint64) []byte { return binary.BigEndian.AppendUint64(nil, v) }
 
 func shortstr(s string) []byte { return append([]byte{byte(len(s))}, s...) }
 func longstr(s string) []byte  { return append(u32(uint32(len(s))), s...) }
+
+func readShortstr(b []byte) string { return string(b[1 : 1+int(b[0])]) }

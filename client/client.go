@@ -50,15 +50,16 @@ type Client struct {
 	lifeCtx       context.Context
 	cancelLife    context.CancelFunc
 	reconnectDone chan struct{}
-	// senderWatchers tracks the sender channel watchers, so Stop can wait for
-	// them as it waits for reconnectDone. Only the reconnect goroutine starts
-	// them, and Stop waits only after that goroutine has exited, so no Go can
-	// race the Wait.
+	// watchers tracks the per-channel watchers, sender and receiver, so Stop
+	// can wait for them as it waits for reconnectDone. Only the reconnect
+	// goroutine starts them, and Stop waits only after that goroutine has
+	// exited, so no Go can race the Wait.
 	//
-	// The receiver watchers are not tracked. Their recovery calls
-	// receiver.Stop, which waits without bound for a delivery in flight, so
-	// joining them here would let a stuck handler hang Client.Stop (#2).
-	senderWatchers sync.WaitGroup
+	// A receiver watcher's recovery calls receiver.Stop, which waits for a
+	// delivery in flight until it finishes or a drain gives up on it. So does
+	// this Stop's own receiver.Stop, so joining the watchers adds no wait a
+	// shutdown did not already have.
+	watchers sync.WaitGroup
 
 	conn        *amqp.Connection
 	receiverChs []*amqp.Channel
@@ -189,8 +190,12 @@ func (c *Client) connectAndWatch(ctx context.Context) {
 }
 
 // Stop tears down all consumers, channels, and the connection. Safe to call
-// before Start or repeatedly. Cancels the reconnect goroutine and waits for
-// it to exit before returning.
+// before Start or repeatedly. Cancels the reconnect goroutine and the channel
+// watchers and waits for them to exit before returning.
+//
+// It waits for a delivery still being handled, however long that takes. The
+// bounded shutdown is Drain(ctx) then Stop: once a drain's deadline has passed
+// with a delivery still running, nothing waits on that delivery again.
 func (c *Client) Stop() error {
 	c.mu.Lock()
 	// Set before the early return, not after it. Stopping is a stronger
@@ -265,12 +270,12 @@ func (c *Client) Stop() error {
 		stopErrs = append(stopErrs, conn.Close())
 	}
 
-	// A sender watcher already inside a channel recovery when the context was
+	// A watcher already inside a channel recovery when the context was
 	// cancelled finishes that recovery before it notices, and logs as it goes.
 	// Waited for after the connection is closed, not before, because closing
-	// it is what ends a recovery's channel open or confirm.select against a
-	// broker that has stopped answering.
-	c.senderWatchers.Wait()
+	// it is what ends a recovery's channel open, confirm.select or topology
+	// declare against a broker that has stopped answering.
+	c.watchers.Wait()
 	return errors.Join(stopErrs...)
 }
 
@@ -418,10 +423,10 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 	// re-open just the affected channel rather than waiting for the
 	// connection-level reconnect loop to rebuild everything.
 	for i, closes := range senderCloses {
-		c.senderWatchers.Go(func() { c.watchSenderChannel(ctx, i, closes) })
+		c.watchers.Go(func() { c.watchSenderChannel(ctx, i, closes) })
 	}
 	for i, closes := range receiverCloses {
-		go c.watchReceiverChannel(ctx, i, closes)
+		c.watchers.Go(func() { c.watchReceiverChannel(ctx, i, closes) })
 	}
 	return nil
 }
