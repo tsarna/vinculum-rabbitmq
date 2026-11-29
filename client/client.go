@@ -894,14 +894,19 @@ func (c *Client) recoverReceiverChannel(ctx context.Context, idx int) (chan *amq
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn != conn || !c.connected {
+	replaced := c.conn != conn || !c.connected
+	if !replaced && idx < len(c.receiverChs) {
+		c.receiverChs[idx] = ch
+	}
+	c.mu.Unlock()
+	if replaced {
+		// Rolled back off the lock. The reconnect loop may already have taken
+		// the loop this recovery started, so this Stop can wait on a delivery
+		// in flight — and Drain needs c.mu to reach the receiver and give up on
+		// it, as Stop does to tear the client down.
 		_ = r.Stop()
 		_ = ch.Close()
 		return nil, errors.New("connection changed during recovery")
-	}
-	if idx < len(c.receiverChs) {
-		c.receiverChs[idx] = ch
 	}
 	return closes, nil
 }
