@@ -37,6 +37,13 @@ type Config struct {
 	// amqp091-go's default (30s).
 	ConnectionTimeout time.Duration
 
+	// CloseTimeout bounds how long Stop waits on the broker: for a connection
+	// setup still in progress when Stop is called to finish, and then for the
+	// broker to acknowledge the connection close. A broker that has stopped
+	// answering otherwise holds Stop until the heartbeat reader gives up, or
+	// forever with heartbeats disabled. 0 = DefaultCloseTimeout.
+	CloseTimeout time.Duration
+
 	// TLSClientConfig is applied when the broker URL uses amqps://. nil
 	// with an amqps:// URL means "system defaults".
 	TLSClientConfig *tls.Config
@@ -96,6 +103,9 @@ type Config struct {
 	// builder.
 	MeterProvider metric.MeterProvider
 }
+
+// DefaultCloseTimeout is the CloseTimeout used when none is configured.
+const DefaultCloseTimeout = 10 * time.Second
 
 // DefaultReconnectBackoff is the backoff schedule used when Config.ReconnectBackoff
 // is nil: initial delay 1s, doubling each attempt up to 60s.

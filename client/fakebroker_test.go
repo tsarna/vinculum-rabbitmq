@@ -39,15 +39,14 @@ type fakeBroker struct {
 	consuming       chan uint16
 	releaseConsumes chan struct{}
 
-	// holdCancels, when set, holds the reply to every basic.cancel until
-	// releaseCancels is closed, and reports each held channel on cancels. A
-	// channel.close behind a held cancel is reported on closingHeld and
-	// answered after it, so replies stay in order as a broker sends them.
-	holdCancels    bool
-	cancels        chan uint16
-	closingHeld    chan uint16
-	releaseCancels chan struct{}
-	heldCancels    sync.WaitGroup
+	// ignoreCancels, when set, never answers basic.cancel, and reports each
+	// one on cancels.
+	ignoreCancels bool
+	cancels       chan uint16
+
+	// silent, when set, answers nothing at all, as a broker that has stopped
+	// responding does not, while still reading what the client sends.
+	silent bool
 }
 
 func newFakeBroker(t *testing.T) *fakeBroker {
@@ -63,8 +62,6 @@ func newFakeBroker(t *testing.T) *fakeBroker {
 		consuming:       make(chan uint16, 8),
 		releaseConsumes: make(chan struct{}),
 		cancels:         make(chan uint16, 8),
-		closingHeld:     make(chan uint16, 8),
-		releaseCancels:  make(chan struct{}),
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go b.serve()
@@ -111,6 +108,12 @@ func (b *fakeBroker) handle(conn net.Conn) {
 		if !ok {
 			return
 		}
+		b.mu.Lock()
+		silent := b.silent
+		b.mu.Unlock()
+		if silent {
+			continue
+		}
 		switch {
 		case class == 10 && id == 11: // connection.start-ok
 			b.send(0, method(10, 30, u16(0), u32(131072), u16(0))) // tune: no heartbeat
@@ -138,16 +141,6 @@ func (b *fakeBroker) handle(conn net.Conn) {
 				b.send(ch, method(20, 11, longstr("")))
 			}()
 		case class == 20 && id == 40: // channel.close from the client
-			b.mu.Lock()
-			hold := b.holdCancels
-			b.mu.Unlock()
-			if hold {
-				select {
-				case b.closingHeld <- ch:
-				default:
-				}
-				b.heldCancels.Wait()
-			}
 			b.send(ch, method(20, 41))
 		case class == 50 && id == 10: // queue.declare, active or passive
 			b.send(ch, method(50, 11, shortstr("q"), u32(0), u32(0)))
@@ -174,24 +167,17 @@ func (b *fakeBroker) handle(conn net.Conn) {
 				b.send(ch, method(60, 21, shortstr(tag)))
 			}()
 		case class == 60 && id == 30: // basic.cancel: tag, no-wait
-			tag := readShortstr(args)
 			b.mu.Lock()
-			hold := b.holdCancels
+			ignore := b.ignoreCancels
 			b.mu.Unlock()
-			if !hold {
-				b.send(ch, method(60, 31, shortstr(tag)))
+			if ignore {
+				select {
+				case b.cancels <- ch:
+				default:
+				}
 				continue
 			}
-			select {
-			case b.cancels <- ch:
-			default:
-			}
-			b.heldCancels.Add(1)
-			go func() {
-				defer b.heldCancels.Done()
-				<-b.releaseCancels
-				b.send(ch, method(60, 31, shortstr(tag)))
-			}()
+			b.send(ch, method(60, 31, shortstr(readShortstr(args))))
 		}
 	}
 }
