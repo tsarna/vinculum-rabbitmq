@@ -19,6 +19,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   joined: their recovery waits on a delivery in flight, and joining them waits
   on the receiver lifecycle work in #2.
 
+- **A drain that lands while a receiver is starting is not undone.** `Start`
+  checked for a drain before it registered the consumer and not after, so a
+  `Drain` landing during `Consume` found no loop, reported a clean drain, and
+  the consumer started anyway. `Start` now checks again before it installs
+  the loop, withdraws the consumer it registered if it has been refused, and
+  wraps the new `receiver.ErrDrained`. The client's connect path treats that
+  refusal as it treats its own drain check — it logs that it is not
+  consuming, rather than tearing down every channel and reconnecting (#2,
+  finding 4).
+
+- **A channel that closes before its watcher runs is still recovered.** Each
+  watcher armed its channel's close notification inside its own goroutine. A
+  channel that had closed by then answered with a closed listener and no
+  error, which the watcher took for an orderly close: it returned without
+  recovering or logging, and the channel stayed dead. The notification is now
+  armed as soon as the channel is opened, on connect and on recovery (#2,
+  finding 5).
+
+- **A receiver channel recovery stops once the client is stopping or
+  drained.** It checked before stopping the receiver, which can wait for a
+  delivery in flight, but not after, and went on to open a channel and
+  declare topology against a broker the process was leaving. It now checks
+  `ctx` and the drain again before those round trips, and a recovery cut
+  short by `Stop` is no longer logged as a failure (#2, finding 6).
+
 - **A failed settle of a delivery is logged, however it was made.** The
   receiver logged a failed ack or nack only when it settled the delivery
   itself. The settle points that settle on the framework's behalf discard

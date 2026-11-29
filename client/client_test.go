@@ -778,3 +778,65 @@ func TestStopWaitsForASenderChannelRecovery(t *testing.T) {
 	assert.Zero(t, logs.FilterMessageSnippet("sender channel recovery failed").Len(),
 		"a recovery cut short by Stop was reported as a failure")
 }
+
+// A watcher can start running after its channel has already closed. A channel
+// that has closed answers NotifyClose by closing the listener with no error,
+// which the watcher reads as an orderly close, so a watcher that armed its own
+// listener returned without recovering or logging and left the channel dead.
+// The listener is armed when the channel is opened, and a watcher started late
+// still gets the close.
+func TestALateWatcherStillRecoversItsChannel(t *testing.T) {
+	broker := newFakeBroker(t)
+	core, logs := observer.New(zap.InfoLevel)
+
+	conn, err := amqp.DialConfig(broker.url(), amqp.Config{Dial: amqp.DefaultDial(2 * time.Second)})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	closes := notifyClose(ch)
+
+	s, err := sender.NewSender().WithClientName("x").Build()
+	require.NoError(t, err)
+	c := NewClient(Config{ClientName: "x", Logger: zap.New(core)})
+	c.AddSender(s)
+	c.mu.Lock()
+	c.conn = conn
+	c.connected = true
+	c.mu.Unlock()
+
+	broker.closeChannel(1, amqp.PreconditionFailed)
+	require.Eventually(t, ch.IsClosed, 2*time.Second, 5*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	watched := make(chan struct{})
+	go func() {
+		c.watchSenderChannel(ctx, 0, closes)
+		close(watched)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-watched
+	})
+
+	require.Eventually(t, func() bool {
+		return logs.FilterMessage("rabbitmq client: sender channel recovered").Len() > 0
+	}, 2*time.Second, 5*time.Millisecond, "a close that landed before the watcher ran was never recovered")
+}
+
+// Stop cancels the life context, and a receiver recovery that sees it
+// cancelled gives up before it opens anything — here, before it reaches a
+// connection that would fail the test if it were used.
+func TestRecoverReceiverChannel_GivesUpOnceStopping(t *testing.T) {
+	c := NewClient(Config{ClientName: "x"})
+	c.receivers = []*receiver.RMQReceiver{mustReceiver(t)}
+	c.mu.Lock()
+	c.connected = true
+	c.conn = &amqp.Connection{}
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.recoverReceiverChannel(ctx, 0)
+	require.ErrorIs(t, err, context.Canceled)
+}

@@ -2,6 +2,7 @@ package receiver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -116,8 +117,9 @@ type RMQReceiver struct {
 	// paths decide whether to start a receiver and then start it, and a drain
 	// landing between those two steps would otherwise slip through and register
 	// the consumer again — during the phase that waits for it to have finished.
-	// Taking the decision and the registration under one lock is what closes
-	// that window.
+	// Start reads it under mu before it registers the consumer and again when
+	// it installs the loop, and the second read is what closes that window:
+	// the registration itself is a round trip, made off the lock.
 	drained bool
 
 	// stillDelivering is the channel a timed-out Drain was waiting on, closed
@@ -210,17 +212,9 @@ func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
 	// reach that state except through a Drain — a Stop with no drain before it
 	// always waits — so this one flag answers for both, and a separate check on
 	// the abandoned loop would be unreachable.
-	// Checked before "already started", because after a drain it is the more
-	// specific and more useful answer: a drained receiver is still started
-	// until Stop runs, and reporting that would send a caller looking for a
-	// double-Start that did not happen.
-	if r.drained {
+	if err := r.startRefusal(); err != nil {
 		r.mu.Unlock()
-		return fmt.Errorf("rabbitmq receiver: drained, not restarting for queue %q", r.queue)
-	}
-	if r.stopWork != nil {
-		r.mu.Unlock()
-		return fmt.Errorf("rabbitmq receiver: already started for queue %q", r.queue)
+		return err
 	}
 	r.mu.Unlock()
 
@@ -260,6 +254,24 @@ func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
 	done := make(chan struct{})
 
 	r.mu.Lock()
+	// Asked again, because the lock was let go for the round trips above, and
+	// a Drain — or a second Start — can have landed in that window. The first
+	// answer only saved a consumer from being registered; this one is what
+	// keeps a refusal true. A Drain that ran in the window found no loop and
+	// reported a clean drain, so installing one now would put a receiver it
+	// has already answered for back to consuming.
+	if err := r.startRefusal(); err != nil {
+		r.mu.Unlock()
+		stopRead()
+		stopWork()
+		// Withdrawn by name rather than left for the caller's channel close:
+		// the connect path keeps the channel of a receiver it did not start,
+		// and a consumer left on it would hold its prefetch unacknowledged
+		// until the connection closes. A cancel that fails leaves the same
+		// thing, and they are redelivered then.
+		_ = ch.Cancel(tag, false)
+		return err
+	}
 	r.stopWork = stopWork
 	r.stopRead = stopRead
 	r.loopDone = done
@@ -272,6 +284,28 @@ func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
 	r.mu.Unlock()
 
 	go r.runLoop(readCtx, workCtx, deliveries, done)
+	return nil
+}
+
+// ErrDrained is wrapped by the error Start returns for a receiver that has been
+// drained. It marks a refusal rather than a failure: the receiver stopped
+// consuming on purpose, and the caller has nothing to retry.
+var ErrDrained = errors.New("drained")
+
+// startRefusal reports why Start may not install a loop, or nil when it may.
+// Called with r.mu held.
+//
+// A drain is checked before "already started", because after a drain it is the
+// more specific and more useful answer: a drained receiver is still started
+// until Stop runs, and reporting that would send a caller looking for a
+// double-Start that did not happen.
+func (r *RMQReceiver) startRefusal() error {
+	if r.drained {
+		return fmt.Errorf("rabbitmq receiver: %w, not restarting for queue %q", ErrDrained, r.queue)
+	}
+	if r.stopWork != nil {
+		return fmt.Errorf("rabbitmq receiver: already started for queue %q", r.queue)
+	}
 	return nil
 }
 
