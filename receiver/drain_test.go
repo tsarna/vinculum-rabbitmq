@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	bus "github.com/tsarna/vinculum-bus"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // drainFixture starts a receiver against a fake channel whose delivery channel
@@ -657,8 +659,7 @@ func TestStartRefusesAfterADrainThatFoundItUnstarted(t *testing.T) {
 
 	fc := &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 4)}
 	startErr := r.Start(context.Background(), fc)
-	require.Error(t, startErr, "a drain must be remembered by a receiver that had not started")
-	assert.Contains(t, startErr.Error(), "drained")
+	require.ErrorIs(t, startErr, ErrDrained, "a drain must be remembered by a receiver that had not started")
 
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
@@ -794,4 +795,91 @@ func TestDrainAndStopComposeInAnyOrder(t *testing.T) {
 	require.NoError(t, err)
 	assert.NoError(t, fresh.Drain(context.Background()))
 	assert.NoError(t, fresh.Stop())
+}
+
+// consumeHoldingChannel holds Consume until release is closed, so a test can
+// land a Drain while Start is off its lock for the round trip.
+type consumeHoldingChannel struct {
+	*fakeChannel
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *consumeHoldingChannel) Consume(queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error) {
+	close(c.entered)
+	<-c.release
+	return c.fakeChannel.Consume(queue, consumer, autoAck, exclusive, noLocal, noWait, args)
+}
+
+// The same refusal again, for a drain that lands *during* Start — after its
+// first check, while it is registering the consumer. That Drain finds no loop
+// and reports a clean drain, so Start must not install one afterwards, and
+// must not leave the consumer it registered on the channel either: the connect
+// path keeps the channel of a receiver it did not start.
+func TestStartRefusesADrainThatLandsDuringConsume(t *testing.T) {
+	r, err := NewReceiver().
+		WithClientName("c").
+		WithQueue("q").
+		WithSubscriber(&fakeSubscriber{}).
+		Build()
+	require.NoError(t, err)
+
+	ch := &consumeHoldingChannel{
+		fakeChannel: &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 4)},
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	started := make(chan error, 1)
+	go func() { started <- r.Start(context.Background(), ch) }()
+	<-ch.entered
+
+	require.NoError(t, drained(t, r), "nothing was consuming yet, so the drain is clean")
+	close(ch.release)
+
+	startErr := <-started
+	require.ErrorIs(t, startErr, ErrDrained, "Start installed a loop after the drain had answered for it")
+
+	r.mu.Lock()
+	running := r.stopWork != nil
+	r.mu.Unlock()
+	assert.False(t, running, "a delivery loop is running on a drained receiver")
+
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	assert.Equal(t, 1, ch.cancelCalls, "the consumer Start registered was left on the channel")
+	assert.Equal(t, ch.lastConsumeArgs.consumer, ch.lastCancelled)
+}
+
+// Under AckNone the broker settled every delivery it sent the moment it sent
+// it, so the ones a refused Start withdraws from cannot be redelivered. They
+// are dropped, which no-ack consumption accepts at shutdown, and logged.
+func TestStartRefusedUnderAckNoneLogsWhatItDiscarded(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	r, err := NewReceiver().
+		WithClientName("c").
+		WithQueue("q").
+		WithSubscriber(&fakeSubscriber{}).
+		WithAckMode(AckNone).
+		WithLogger(zap.New(core)).
+		Build()
+	require.NoError(t, err)
+
+	ch := &consumeHoldingChannel{
+		fakeChannel: &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 4)},
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	started := make(chan error, 1)
+	go func() { started <- r.Start(context.Background(), ch) }()
+	<-ch.entered
+
+	require.NoError(t, drained(t, r))
+	require.True(t, deliver(ch.fakeChannel, nil, "one", 1))
+	require.True(t, deliver(ch.fakeChannel, nil, "two", 2))
+	close(ch.release)
+	require.ErrorIs(t, <-started, ErrDrained)
+
+	entries := logs.FilterMessageSnippet("discarded the no-ack deliveries").All()
+	require.Len(t, entries, 1)
+	assert.Equal(t, int64(2), entries[0].ContextMap()["discarded"])
 }

@@ -333,6 +333,8 @@ func (c *Client) isDrained() bool {
 func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error {
 	senderChs := make([]*amqp.Channel, 0, len(c.senders))
 	receiverChs := make([]*amqp.Channel, 0, len(c.receivers))
+	senderCloses := make([]chan *amqp.Error, 0, len(c.senders))
+	receiverCloses := make([]chan *amqp.Error, 0, len(c.receivers))
 
 	cleanup := func() {
 		for _, r := range c.receivers {
@@ -358,6 +360,7 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 			cleanup()
 			return fmt.Errorf("rabbitmq client %q: open channel for sender %d: %w", c.cfg.ClientName, i, err)
 		}
+		senderCloses = append(senderCloses, notifyClose(ch))
 		s.SetChannel(ch)
 		senderChs = append(senderChs, ch)
 	}
@@ -368,6 +371,7 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 			cleanup()
 			return fmt.Errorf("rabbitmq client %q: open channel for receiver %q: %w", c.cfg.ClientName, r.Queue(), err)
 		}
+		closes := notifyClose(ch)
 		if topoErr := r.DeclareTopology(ch); topoErr != nil {
 			_ = ch.Close()
 			cleanup()
@@ -379,16 +383,29 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 		// between the drain and the stop. Registering the consumer again there
 		// would put the process back to consuming during the phase that waits
 		// for it to have finished.
+		//
+		// The receiver's own refusal answers the same way, because a drain can
+		// land after the check and before Start registers the consumer. It is
+		// the decision this check was making, arrived at a moment later, and
+		// tearing down every channel over it would turn an orderly shutdown
+		// into a reconnect.
+		var startErr error
 		if c.isDrained() {
+			startErr = receiver.ErrDrained
+		} else {
+			startErr = r.Start(ctx, ch)
+		}
+		if errors.Is(startErr, receiver.ErrDrained) {
 			c.cfg.Logger.Info("rabbitmq client: connected while draining; not consuming",
 				zap.String("client", c.cfg.ClientName),
 				zap.String("queue", r.Queue()))
-		} else if startErr := r.Start(ctx, ch); startErr != nil {
+		} else if startErr != nil {
 			_ = ch.Close()
 			cleanup()
 			return fmt.Errorf("rabbitmq client %q: start receiver %q: %w", c.cfg.ClientName, r.Queue(), startErr)
 		}
 		receiverChs = append(receiverChs, ch)
+		receiverCloses = append(receiverCloses, closes)
 	}
 
 	c.mu.Lock()
@@ -400,13 +417,26 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 	// individual channel dying without taking the connection with it) and
 	// re-open just the affected channel rather than waiting for the
 	// connection-level reconnect loop to rebuild everything.
-	for i, ch := range senderChs {
-		c.senderWatchers.Go(func() { c.watchSenderChannel(ctx, i, ch) })
+	for i, closes := range senderCloses {
+		c.senderWatchers.Go(func() { c.watchSenderChannel(ctx, i, closes) })
 	}
-	for i, ch := range receiverChs {
-		go c.watchReceiverChannel(ctx, i, ch)
+	for i, closes := range receiverCloses {
+		go c.watchReceiverChannel(ctx, i, closes)
 	}
 	return nil
+}
+
+// notifyClose arms ch's close notification for the channel's watcher.
+//
+// Armed as soon as the channel is open, not by the watcher once it runs. A
+// channel that has already closed answers NotifyClose by closing the listener
+// without an error, which a watcher reads as an orderly close and returns on —
+// so a close landing before a late watcher armed its own listener went
+// unrecovered and unlogged, and left the channel dead.
+//
+// Buffered, because the library delivers the close error with a blocking send.
+func notifyClose(ch *amqp.Channel) chan *amqp.Error {
+	return ch.NotifyClose(make(chan *amqp.Error, 1))
 }
 
 // watchConnAndReconnect blocks on the current connection's NotifyClose
@@ -612,10 +642,10 @@ func isConnectionLevel(err *amqp.Error) bool {
 // recovers it (opens a new channel on the same connection and re-installs
 // it) on channel-level errors. Connection-level errors cause the watcher to
 // exit and let the connection-level reconnect loop re-establish everything.
-func (c *Client) watchSenderChannel(ctx context.Context, idx int, ch *amqp.Channel) {
+//
+// closeNotif is the channel's close notification, armed by whoever opened it.
+func (c *Client) watchSenderChannel(ctx context.Context, idx int, closeNotif chan *amqp.Error) {
 	for {
-		closeNotif := ch.NotifyClose(make(chan *amqp.Error, 1))
-
 		select {
 		case <-ctx.Done():
 			return
@@ -640,7 +670,7 @@ func (c *Client) watchSenderChannel(ctx context.Context, idx int, ch *amqp.Chann
 				zap.Int("code", amqpErr.Code),
 				zap.String("reason", amqpErr.Reason))
 
-			newCh, err := c.recoverSenderChannel(ctx, idx)
+			newCloses, err := c.recoverSenderChannel(ctx, idx)
 			if err != nil && ctx.Err() != nil {
 				// Stop is under way and closes the connection anyway: the
 				// recovery was abandoned, not failed, and no reconnect follows.
@@ -657,7 +687,7 @@ func (c *Client) watchSenderChannel(ctx context.Context, idx int, ch *amqp.Chann
 			c.cfg.Logger.Info("rabbitmq client: sender channel recovered",
 				zap.String("client", c.cfg.ClientName),
 				zap.Int("sender_index", idx))
-			ch = newCh
+			closeNotif = newCloses
 		}
 	}
 }
@@ -665,10 +695,8 @@ func (c *Client) watchSenderChannel(ctx context.Context, idx int, ch *amqp.Chann
 // watchReceiverChannel mirrors watchSenderChannel for receivers. Recovery
 // includes stopping the receiver (to reset its internal state), re-running
 // DeclareTopology on the new channel, and Start'ing again.
-func (c *Client) watchReceiverChannel(ctx context.Context, idx int, ch *amqp.Channel) {
+func (c *Client) watchReceiverChannel(ctx context.Context, idx int, closeNotif chan *amqp.Error) {
 	for {
-		closeNotif := ch.NotifyClose(make(chan *amqp.Error, 1))
-
 		select {
 		case <-ctx.Done():
 			return
@@ -693,7 +721,12 @@ func (c *Client) watchReceiverChannel(ctx context.Context, idx int, ch *amqp.Cha
 				zap.Int("code", amqpErr.Code),
 				zap.String("reason", amqpErr.Reason))
 
-			newCh, err := c.recoverReceiverChannel(ctx, idx)
+			newCloses, err := c.recoverReceiverChannel(ctx, idx)
+			if err != nil && ctx.Err() != nil {
+				// Stop is under way and closes the connection anyway, as for
+				// a sender: abandoned, not failed.
+				return
+			}
 			if errors.Is(err, errDrained) {
 				// Declined, not failed, and there will be no reconnect either:
 				// the process is shutting down and this receiver has stopped
@@ -714,21 +747,21 @@ func (c *Client) watchReceiverChannel(ctx context.Context, idx int, ch *amqp.Cha
 			c.cfg.Logger.Info("rabbitmq client: receiver channel recovered",
 				zap.String("client", c.cfg.ClientName),
 				zap.Int("receiver_index", idx))
-			ch = newCh
+			closeNotif = newCloses
 		}
 	}
 }
 
 // recoverSenderChannel opens a new channel on the current connection and
 // installs it via sender.SetChannel (which re-applies confirm-mode and
-// re-arms the returns watcher). Returns an error if the connection is no
-// longer available, in which case the caller should defer to the
-// connection-level reconnect loop.
+// re-arms the returns watcher), returning the new channel's close
+// notification. Returns an error if the connection is no longer available, in
+// which case the caller should defer to the connection-level reconnect loop.
 //
 // A cancelled ctx means Stop is under way, so the recovery gives up rather than
 // open a channel the teardown would close straight away. It checks before the
 // open and again after it, before the channel reaches the sender.
-func (c *Client) recoverSenderChannel(ctx context.Context, idx int) (*amqp.Channel, error) {
+func (c *Client) recoverSenderChannel(ctx context.Context, idx int) (chan *amqp.Error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -749,6 +782,7 @@ func (c *Client) recoverSenderChannel(ctx context.Context, idx int) (*amqp.Chann
 	if err != nil {
 		return nil, fmt.Errorf("open new sender channel: %w", err)
 	}
+	closes := notifyClose(ch)
 	if err := ctx.Err(); err != nil {
 		_ = ch.Close()
 		return nil, err
@@ -767,14 +801,22 @@ func (c *Client) recoverSenderChannel(ctx context.Context, idx int) (*amqp.Chann
 	if idx < len(c.senderChs) {
 		c.senderChs[idx] = ch
 	}
-	return ch, nil
+	return closes, nil
 }
 
 // recoverReceiverChannel opens a new channel on the current connection,
-// re-runs DeclareTopology, and re-starts the receiver. r.Stop is called
-// first to reset the receiver's internal cancel/done state — the delivery
-// loop has already exited on its own when the underlying channel closed.
-func (c *Client) recoverReceiverChannel(ctx context.Context, idx int) (*amqp.Channel, error) {
+// re-runs DeclareTopology, and re-starts the receiver, returning the new
+// channel's close notification. r.Stop is called first to reset the receiver's
+// internal cancel/done state — the delivery loop has already exited on its own
+// when the underlying channel closed.
+//
+// A cancelled ctx means Stop is under way, and the recovery gives up, as a
+// sender's does.
+func (c *Client) recoverReceiverChannel(ctx context.Context, idx int) (chan *amqp.Error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	c.mu.Lock()
 	conn := c.conn
 	connected := c.connected
@@ -811,10 +853,23 @@ func (c *Client) recoverReceiverChannel(ctx context.Context, idx int) (*amqp.Cha
 	// the bookkeeping.
 	_ = r.Stop()
 
+	// Asked again, because Stop waits for a delivery still in flight, and the
+	// client may have been drained or stopped while it did. The round trips
+	// below are what anything waiting on this recovery would wait for next,
+	// against a broker the process is leaving — and one that has stopped
+	// answering holds each of them until the heartbeat gives up.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.isDrained() {
+		return nil, errDrained
+	}
+
 	ch, err := conn.Channel()
 	if err != nil {
 		return nil, fmt.Errorf("open new receiver channel: %w", err)
 	}
+	closes := notifyClose(ch)
 	if topoErr := r.DeclareTopology(ch); topoErr != nil {
 		_ = ch.Close()
 		return nil, fmt.Errorf("redeclare topology: %w", topoErr)
@@ -827,6 +882,9 @@ func (c *Client) recoverReceiverChannel(ctx context.Context, idx int) (*amqp.Cha
 	}
 	if startErr := r.Start(ctx, ch); startErr != nil {
 		_ = ch.Close()
+		if errors.Is(startErr, receiver.ErrDrained) {
+			return nil, errDrained
+		}
 		return nil, fmt.Errorf("restart receiver: %w", startErr)
 	}
 
@@ -840,7 +898,7 @@ func (c *Client) recoverReceiverChannel(ctx context.Context, idx int) (*amqp.Cha
 	if idx < len(c.receiverChs) {
 		c.receiverChs[idx] = ch
 	}
-	return ch, nil
+	return closes, nil
 }
 
 // redactURL strips userinfo (username:password@) from a broker URL for log
