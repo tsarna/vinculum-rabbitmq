@@ -1051,3 +1051,111 @@ func TestAReconnectDoesNotStartASecondLoopBehindAStuckRecovery(t *testing.T) {
 	stopReturns(t, c, 3*time.Second)
 	assert.Equal(t, 1, broker.consumeCalls(), "the reconnect consumed again after the drain")
 }
+
+// closeTimeoutClient starts a client with one receiver on broker, with
+// closeTimeout as its CloseTimeout, without waiting for it to connect.
+func closeTimeoutClient(t *testing.T, broker *fakeBroker, closeTimeout time.Duration) *Client {
+	t.Helper()
+	r, err := receiver.NewReceiver().WithClientName("x").WithQueue("q").WithSubscriber(&noopSubscriber{}).Build()
+	require.NoError(t, err)
+	c := NewClient(Config{
+		ClientName:        "x",
+		Brokers:           []string{broker.url()},
+		Logger:            zap.NewNop(),
+		ConnectionTimeout: time.Second,
+		CloseTimeout:      closeTimeout,
+		ReconnectBackoff:  func(int) time.Duration { return 10 * time.Millisecond },
+	})
+	c.AddReceiver(r)
+	require.NoError(t, c.Start(context.Background()))
+	t.Cleanup(func() { _ = c.Stop() })
+	return c
+}
+
+// awaitSignal fails the test unless ch receives within two seconds.
+func awaitSignal(t *testing.T, ch <-chan uint16, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal(what)
+	}
+}
+
+// A drain that lands while the connect path's Start is registering the consumer
+// makes Start withdraw it again. Stop waits for the connect goroutine before it
+// closes the connection, so a basic.cancel the broker never answers must give
+// up on the life context Stop cancels first (#19). The close timeout is long
+// enough that only that answers inside the limit.
+func TestStopDoesNotWaitOnARefusedStartsCancel(t *testing.T) {
+	broker := newFakeBroker(t)
+	broker.mu.Lock()
+	broker.holdConsumes = true
+	broker.ignoreCancels = true
+	broker.mu.Unlock()
+	c := closeTimeoutClient(t, broker, 10*time.Second)
+
+	awaitSignal(t, broker.consuming, "the receiver never registered its consumer")
+	require.NoError(t, c.Drain(context.Background()), "nothing was consuming yet, so the drain is clean")
+	close(broker.releaseConsumes)
+	awaitSignal(t, broker.cancels, "the refused Start never withdrew its consumer")
+
+	stopReturns(t, c, 2*time.Second)
+}
+
+// Against a broker that has stopped answering, Stop's closes are bounded by the
+// close timeout. Each channel.close and the connection.close wait for a reply,
+// and the fake broker sends no heartbeats, so nothing else would end them.
+func TestStopIsBoundedAgainstASilentBroker(t *testing.T) {
+	broker := newFakeBroker(t)
+	c := closeTimeoutClient(t, broker, 200*time.Millisecond)
+	require.Eventually(t, c.IsConnected, 2*time.Second, 5*time.Millisecond)
+
+	broker.mu.Lock()
+	broker.silent = true
+	broker.mu.Unlock()
+
+	stopReturns(t, c, 2*time.Second)
+}
+
+// A Stop that lands while the connect path is waiting on the broker mid-setup
+// cannot wait for that setup forever: once the close timeout has passed, the
+// connection is closed under it.
+func TestStopIsBoundedBehindASetupTheBrokerNeverAnswers(t *testing.T) {
+	broker := newFakeBroker(t)
+	broker.mu.Lock()
+	broker.holdConsumes = true
+	broker.mu.Unlock()
+	c := closeTimeoutClient(t, broker, 200*time.Millisecond)
+
+	awaitSignal(t, broker.consuming, "the receiver never registered its consumer")
+	stopReturns(t, c, 2*time.Second)
+}
+
+// A Stop that lands during an ordinary setup lets it finish rather than closing
+// the connection under it.
+func TestStopLetsASetupInProgressFinish(t *testing.T) {
+	broker := newFakeBroker(t)
+	broker.mu.Lock()
+	broker.holdConsumes = true
+	broker.mu.Unlock()
+	core, logs := observer.New(zap.WarnLevel)
+	r, err := receiver.NewReceiver().WithClientName("x").WithQueue("q").WithSubscriber(&noopSubscriber{}).Build()
+	require.NoError(t, err)
+	c := NewClient(Config{
+		ClientName:        "x",
+		Brokers:           []string{broker.url()},
+		Logger:            zap.New(core),
+		ConnectionTimeout: time.Second,
+		CloseTimeout:      10 * time.Second,
+		ReconnectBackoff:  func(int) time.Duration { return 10 * time.Millisecond },
+	})
+	c.AddReceiver(r)
+	require.NoError(t, c.Start(context.Background()))
+
+	awaitSignal(t, broker.consuming, "the receiver never registered its consumer")
+	time.AfterFunc(100*time.Millisecond, func() { close(broker.releaseConsumes) })
+	stopReturns(t, c, 2*time.Second)
+	assert.Zero(t, logs.FilterMessage("rabbitmq client: setup channels failed").Len(),
+		"the setup was abandoned although the broker answered")
+}

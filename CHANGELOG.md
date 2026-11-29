@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`Config.CloseTimeout`** (default `DefaultCloseTimeout`, 10s) bounds how
+  long `Client.Stop` waits on the broker.
+
+### Fixed
+
+- **`Client.Stop` is bounded against a broker that has stopped answering.**
+  `Stop` closed every channel with its own `channel.close` and then the
+  connection, and each waits for the broker's reply with no deadline, so a
+  silent broker held `Stop` until the heartbeat reader gave up, or forever
+  with heartbeats disabled. `Stop` now closes only the connection, which takes
+  the channels with it, and waits at most `CloseTimeout` for the reply. A
+  connection setup still in progress when `Stop` is called gets
+  `CloseTimeout` to finish; after that its connection is closed under it,
+  which ends the round trip it was waiting on.
+
+- **A refused `Start` no longer holds up `Client.Stop` on an unanswered
+  `basic.cancel`.** When a `Drain` lands while `Start` is registering the
+  consumer, `Start` withdraws it again, and that `basic.cancel` waited for the
+  broker's reply with no deadline. `Client.Stop` waits for the connect path's
+  `Start` before it closes anything, so a broker that stopped answering held
+  `Stop` until the heartbeat reader gave up, or forever with heartbeats
+  disabled. The cancel now gives up when `Start`'s context ends, which is the
+  life context `Stop` cancels first, as `Drain`'s cancel already did. Under
+  `AckNone`, a cancel that timed out counts as unconfirmed when logging the
+  discarded deliveries (#19).
+
 ## [0.11.0] - 2026-11-28
 
 ### Fixed

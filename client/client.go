@@ -77,6 +77,9 @@ func NewClient(cfg Config) *Client {
 	if cfg.ReconnectBackoff == nil {
 		cfg.ReconnectBackoff = DefaultReconnectBackoff
 	}
+	if cfg.CloseTimeout <= 0 {
+		cfg.CloseTimeout = DefaultCloseTimeout
+	}
 	var meter metric.Meter
 	if cfg.MeterProvider != nil {
 		meter = cfg.MeterProvider.Meter("github.com/tsarna/vinculum-rabbitmq/client")
@@ -253,21 +256,16 @@ func (c *Client) Stop() error {
 
 	c.mu.Lock()
 	conn := c.conn
-	senderChs := c.senderChs
-	receiverChs := c.receiverChs
 	c.conn = nil
 	c.senderChs = nil
 	c.receiverChs = nil
 	c.mu.Unlock()
 
-	for _, ch := range receiverChs {
-		_ = ch.Close()
-	}
-	for _, ch := range senderChs {
-		_ = ch.Close()
-	}
+	// The channels are not closed one by one first. Each channel.close is a
+	// round trip with no deadline, and the connection close takes every
+	// channel with it, on the broker and in the library alike.
 	if conn != nil {
-		stopErrs = append(stopErrs, conn.Close())
+		stopErrs = append(stopErrs, c.closeConn(conn))
 	}
 
 	// A watcher already inside a channel recovery when the context was
@@ -431,6 +429,55 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 	return nil
 }
 
+// errSetupAbandoned reports a connection setup that Stop closed the connection
+// under, because it had not finished within CloseTimeout.
+var errSetupAbandoned = errors.New("setup did not finish within the close timeout after Stop; connection closed")
+
+// setupWithinStop runs setupChannels, and closes conn under it if Stop
+// cancels ctx and the setup has not finished CloseTimeout later.
+//
+// Stop waits for the connect goroutine before it closes the connection, and
+// every step of a setup is a round trip with no deadline. Against a broker
+// that has stopped answering, closing the connection is what ends them. A
+// setup that is merely in progress is given the time to finish, so a Stop that
+// lands during an ordinary connect still gets the orderly shutdown.
+func (c *Client) setupWithinStop(ctx context.Context, conn *amqp.Connection) error {
+	finished := make(chan struct{})
+	exited := make(chan struct{})
+	var abandoned bool
+	go func() {
+		defer close(exited)
+		select {
+		case <-finished:
+			return
+		case <-ctx.Done():
+		}
+		grace := time.NewTimer(c.cfg.CloseTimeout)
+		defer grace.Stop()
+		select {
+		case <-finished:
+			return
+		case <-grace.C:
+		}
+		abandoned = true
+		_ = c.closeConn(conn)
+	}()
+
+	err := c.setupChannels(ctx, conn)
+	close(finished)
+	<-exited
+	if abandoned && err == nil {
+		err = errSetupAbandoned
+	}
+	return err
+}
+
+// closeConn closes conn, waiting no longer than CloseTimeout for the broker to
+// acknowledge it. Closing it ends every round trip still waiting on it.
+func (c *Client) closeConn(conn *amqp.Connection) error {
+	return conn.CloseDeadline(time.Now().Add(c.cfg.CloseTimeout))
+}
+
 // notifyClose arms ch's close notification for the channel's watcher.
 //
 // Armed as soon as the channel is open, not by the watcher once it runs. A
@@ -557,12 +604,12 @@ func (c *Client) connect(ctx context.Context, initial bool) (*amqp.Connection, b
 
 			// Got a connection. Setup channels — any failure here means we
 			// have a connection we can't use; close it and keep trying.
-			if setupErr := c.setupChannels(ctx, conn); setupErr != nil {
+			if setupErr := c.setupWithinStop(ctx, conn); setupErr != nil {
 				c.cfg.Logger.Warn("rabbitmq client: setup channels failed",
 					zap.String("client", c.cfg.ClientName),
 					zap.Bool("initial", initial),
 					zap.Error(setupErr))
-				_ = conn.Close()
+				_ = c.closeConn(conn)
 				continue
 			}
 

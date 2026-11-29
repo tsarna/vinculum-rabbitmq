@@ -32,6 +32,21 @@ type fakeBroker struct {
 	holdOpens bool
 	opened    chan uint16
 	release   chan struct{}
+
+	// holdConsumes, when set, holds the reply to every basic.consume until
+	// releaseConsumes is closed, and reports each held channel on consuming.
+	holdConsumes    bool
+	consuming       chan uint16
+	releaseConsumes chan struct{}
+
+	// ignoreCancels, when set, never answers basic.cancel, and reports each
+	// one on cancels.
+	ignoreCancels bool
+	cancels       chan uint16
+
+	// silent, when set, answers nothing at all, as a broker that has stopped
+	// responding does not, while still reading what the client sends.
+	silent bool
 }
 
 func newFakeBroker(t *testing.T) *fakeBroker {
@@ -43,6 +58,10 @@ func newFakeBroker(t *testing.T) *fakeBroker {
 		ln:      ln,
 		opened:  make(chan uint16, 8),
 		release: make(chan struct{}),
+
+		consuming:       make(chan uint16, 8),
+		releaseConsumes: make(chan struct{}),
+		cancels:         make(chan uint16, 8),
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go b.serve()
@@ -89,6 +108,12 @@ func (b *fakeBroker) handle(conn net.Conn) {
 		if !ok {
 			return
 		}
+		b.mu.Lock()
+		silent := b.silent
+		b.mu.Unlock()
+		if silent {
+			continue
+		}
 		switch {
 		case class == 10 && id == 11: // connection.start-ok
 			b.send(0, method(10, 30, u16(0), u32(131072), u16(0))) // tune: no heartbeat
@@ -127,9 +152,31 @@ func (b *fakeBroker) handle(conn net.Conn) {
 			b.mu.Lock()
 			b.consumers[ch] = tag
 			b.consumes++
+			hold := b.holdConsumes
 			b.mu.Unlock()
-			b.send(ch, method(60, 21, shortstr(tag)))
+			if !hold {
+				b.send(ch, method(60, 21, shortstr(tag)))
+				continue
+			}
+			select {
+			case b.consuming <- ch:
+			default:
+			}
+			go func() {
+				<-b.releaseConsumes
+				b.send(ch, method(60, 21, shortstr(tag)))
+			}()
 		case class == 60 && id == 30: // basic.cancel: tag, no-wait
+			b.mu.Lock()
+			ignore := b.ignoreCancels
+			b.mu.Unlock()
+			if ignore {
+				select {
+				case b.cancels <- ch:
+				default:
+				}
+				continue
+			}
 			b.send(ch, method(60, 31, shortstr(readShortstr(args))))
 		}
 	}

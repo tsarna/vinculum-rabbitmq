@@ -884,6 +884,58 @@ func TestStartRefusedUnderAckNoneLogsWhatItDiscarded(t *testing.T) {
 	assert.Equal(t, int64(2), entries[0].ContextMap()["discarded"])
 }
 
+// The consumer a refused Start withdraws is withdrawn under Start's context.
+// The client's Stop cancels that context and then waits for Start before it
+// closes the connection, and closing the connection is the only other thing
+// that would end a cancel the broker never answers (#19). Under AckNone the
+// count of what was discarded must not wait on that cancel either.
+func TestARefusedStartDoesNotWaitOnAnUnansweredCancel(t *testing.T) {
+	for name, mode := range map[string]AckMode{"after handling": AckAfterHandling, "none": AckNone} {
+		t.Run(name, func(t *testing.T) {
+			r, err := NewReceiver().
+				WithClientName("c").
+				WithQueue("q").
+				WithSubscriber(&fakeSubscriber{}).
+				WithAckMode(mode).
+				Build()
+			require.NoError(t, err)
+
+			block := make(chan struct{})
+			defer close(block)
+			ch := &consumeHoldingChannel{
+				fakeChannel: &fakeChannel{
+					deliveriesChan: make(chan amqp.Delivery, 4),
+					cancelBlock:    block,
+				},
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := make(chan error, 1)
+			go func() { started <- r.Start(ctx, ch) }()
+			<-ch.entered
+
+			require.NoError(t, drained(t, r))
+			close(ch.release)
+
+			select {
+			case err := <-started:
+				t.Fatalf("Start returned before the cancel was answered or ctx ended: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			cancel()
+
+			select {
+			case err := <-started:
+				assert.ErrorIs(t, err, ErrDrained)
+			case <-time.After(2 * time.Second):
+				t.Fatal("Start waited on basic.cancel past its context")
+			}
+		})
+	}
+}
+
 // stopInBackground stops r off the test goroutine, the way the client's channel
 // recovery does, and returns once that Stop has taken charge of the loop.
 func stopInBackground(t *testing.T, r *RMQReceiver) <-chan error {
