@@ -12,6 +12,8 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	bus "github.com/tsarna/vinculum-bus"
 )
 
@@ -846,4 +848,38 @@ func TestStartRefusesADrainThatLandsDuringConsume(t *testing.T) {
 	defer ch.mu.Unlock()
 	assert.Equal(t, 1, ch.cancelCalls, "the consumer Start registered was left on the channel")
 	assert.Equal(t, ch.lastConsumeArgs.consumer, ch.lastCancelled)
+}
+
+// Under AckNone the broker settled every delivery it sent the moment it sent
+// it, so the ones a refused Start withdraws from cannot be redelivered. They
+// are dropped, which no-ack consumption accepts at shutdown, and logged.
+func TestStartRefusedUnderAckNoneLogsWhatItDiscarded(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	r, err := NewReceiver().
+		WithClientName("c").
+		WithQueue("q").
+		WithSubscriber(&fakeSubscriber{}).
+		WithAckMode(AckNone).
+		WithLogger(zap.New(core)).
+		Build()
+	require.NoError(t, err)
+
+	ch := &consumeHoldingChannel{
+		fakeChannel: &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 4)},
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	started := make(chan error, 1)
+	go func() { started <- r.Start(context.Background(), ch) }()
+	<-ch.entered
+
+	require.NoError(t, drained(t, r))
+	require.True(t, deliver(ch.fakeChannel, nil, "one", 1))
+	require.True(t, deliver(ch.fakeChannel, nil, "two", 2))
+	close(ch.release)
+	require.ErrorIs(t, <-started, ErrDrained)
+
+	entries := logs.FilterMessageSnippet("discarded the no-ack deliveries").All()
+	require.Len(t, entries, 1)
+	assert.Equal(t, int64(2), entries[0].ContextMap()["discarded"])
 }

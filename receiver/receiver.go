@@ -269,7 +269,10 @@ func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
 		// and a consumer left on it would hold its prefetch unacknowledged
 		// until the connection closes. A cancel that fails leaves the same
 		// thing, and they are redelivered then.
-		_ = ch.Cancel(tag, false)
+		cancelErr := ch.Cancel(tag, false)
+		if r.ackMode == AckNone {
+			r.reportDiscarded(deliveries, cancelErr == nil)
+		}
 		return err
 	}
 	r.stopWork = stopWork
@@ -291,6 +294,42 @@ func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
 // drained. It marks a refusal rather than a failure: the receiver stopped
 // consuming on purpose, and the caller has nothing to retry.
 var ErrDrained = errors.New("drained")
+
+// reportDiscarded counts the deliveries a refused Start received between
+// registering its consumer and withdrawing it, and logs them. Under AckNone the
+// broker settled each one when it sent it, so nothing redelivers them: they are
+// lost, which no-ack consumption accepts at shutdown, and this makes the loss
+// visible.
+//
+// After a cancel that succeeded, the library closes deliveries behind what it
+// had buffered, so the whole backlog is counted. After one that failed there is
+// no such promise, and only what is already waiting is.
+func (r *RMQReceiver) reportDiscarded(deliveries <-chan amqp.Delivery, cancelled bool) {
+	n := 0
+	if cancelled {
+		for range deliveries {
+			n++
+		}
+	} else {
+	buffered:
+		for {
+			select {
+			case _, ok := <-deliveries:
+				if !ok {
+					break buffered
+				}
+				n++
+			default:
+				break buffered
+			}
+		}
+	}
+	if n > 0 {
+		r.logger.Warn("rabbitmq receiver: drained while starting; discarded the no-ack deliveries the broker had already sent",
+			zap.String("queue", r.queue),
+			zap.Int("discarded", n))
+	}
+}
 
 // startRefusal reports why Start may not install a loop, or nil when it may.
 // Called with r.mu held.

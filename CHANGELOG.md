@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Drain` landing during `Consume` found no loop, reported a clean drain, and
   the consumer started anyway. `Start` now checks again before it installs
   the loop, withdraws the consumer it registered if it has been refused, and
-  wraps the new `receiver.ErrDrained`. The client's connect path treats that
+  wraps the new `receiver.ErrDrained`. Under `AckNone` the deliveries the
+  broker sent in that window were settled when it sent them and cannot be
+  redelivered, so they are dropped and their count logged at Warn. The client's connect path treats that
   refusal as it treats its own drain check — it logs that it is not
   consuming, rather than tearing down every channel and reconnecting (#2,
   finding 4).
