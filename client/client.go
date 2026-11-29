@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -26,6 +27,10 @@ import (
 // without the connection dropping — by re-opening just that channel.
 type Client struct {
 	cfg Config
+
+	// sockets maps each live *amqp.Connection to its *deadlineConn, so a close
+	// can cap the socket's deadline.
+	sockets sync.Map
 
 	senders   []*sender.RMQSender
 	receivers []*receiver.RMQReceiver
@@ -475,7 +480,11 @@ func (c *Client) setupWithinStop(ctx context.Context, conn *amqp.Connection) err
 // closeConn closes conn, waiting no longer than CloseTimeout for the broker to
 // acknowledge it. Closing it ends every round trip still waiting on it.
 func (c *Client) closeConn(conn *amqp.Connection) error {
-	return conn.CloseDeadline(time.Now().Add(c.cfg.CloseTimeout))
+	deadline := time.Now().Add(c.cfg.CloseTimeout)
+	if sock, ok := c.sockets.Load(conn); ok {
+		_ = sock.(*deadlineConn).capAt(deadline)
+	}
+	return conn.CloseDeadline(deadline)
 }
 
 // notifyClose arms ch's close notification for the channel's watcher.
@@ -662,10 +671,38 @@ func (c *Client) dialOne(url string) (*amqp.Connection, error) {
 			&amqp.PlainAuth{Username: c.cfg.Username, Password: c.cfg.Password},
 		}
 	}
-	if c.cfg.ConnectionTimeout > 0 {
-		amqpCfg.Dial = amqp.DefaultDial(c.cfg.ConnectionTimeout)
+	dial := amqp.DefaultDial(c.dialTimeout(url))
+	var sock *deadlineConn
+	amqpCfg.Dial = func(network, addr string) (net.Conn, error) {
+		conn, err := dial(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		sock = &deadlineConn{Conn: conn}
+		return sock, nil
 	}
-	return amqp.DialConfig(url, amqpCfg)
+	conn, err := amqp.DialConfig(url, amqpCfg)
+	if err != nil {
+		return nil, err
+	}
+	c.sockets.Store(conn, sock)
+	go func() {
+		<-conn.NotifyClose(make(chan *amqp.Error, 1))
+		c.sockets.Delete(conn)
+	}()
+	return conn, nil
+}
+
+// dialTimeout is ConnectionTimeout, or else what amqp091-go would use for url
+// itself: its connection_timeout parameter, or 30s.
+func (c *Client) dialTimeout(url string) time.Duration {
+	if c.cfg.ConnectionTimeout > 0 {
+		return c.cfg.ConnectionTimeout
+	}
+	if uri, err := amqp.ParseURI(url); err == nil && uri.ConnectionTimeout > 0 {
+		return time.Duration(uri.ConnectionTimeout) * time.Millisecond
+	}
+	return 30 * time.Second
 }
 
 // isConnectionLevel reports whether an AMQP error code on a channel's
