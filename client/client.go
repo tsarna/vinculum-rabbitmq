@@ -409,13 +409,30 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 		// the cycle up before it waits for the delivery loop, so that a stuck
 		// delivery cannot keep a second Stop waiting, and a Start in that window
 		// would install a second loop over a live one. The refusal is transient
-		// and belongs to that other goroutine, so this one waits it out the way
+		// and belongs to that other goroutine, so this one defers to it the way
 		// the gate prescribes: Stop, then retry.
 		//
-		// Once, not in a loop. The Stop is bounded — it waits on the owner,
-		// which is bounded by whatever bounded the drain — but a failure here
-		// costs a reconnect attempt, and a client with max_reconnect_attempts
-		// set must not be able to spend them losing this race.
+		// "Defers to it" rather than "waits for it", because the Stop below is
+		// not tied to the one this Start was refused by. If that one finishes
+		// and a recovery starts the receiver again before this line runs, this
+		// Stop takes and retires *that* cycle and the retry installs its own.
+		// Which is the outcome wanted: this is the connect path of the live
+		// connection, so the receiver is its to drive, and a recovery left
+		// holding a channel for a connection that has been replaced rolls it
+		// back when it finds c.conn changed.
+		//
+		// Once, not in a loop. A failure here costs a reconnect attempt, and a
+		// client with max_reconnect_attempts set must not be able to spend them
+		// losing this race.
+		//
+		// Not bounded, and no worse than before for it. The gate's Stop waits
+		// out whichever Stop owns the cycle, and that one is bounded only by a
+		// drain's deadline — of which there is none on a recovery rollback or a
+		// disconnect, so a stuck delivery holds it for as long as it runs. That
+		// is already what a reconnect does to itself: handleDisconnect stops
+		// every receiver before it dials, with the same unbounded wait, which is
+		// what TestAReconnectDoesNotStartASecondLoopBehindAStuckRecovery pins.
+		// What bounds the whole thing is Client.Drain(ctx) ahead of the stop.
 		//
 		// Retried on the same channel, which is safe because the receiver asks
 		// the gate before it registers anything: a refusal it saw coming left no

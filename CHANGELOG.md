@@ -18,19 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prefetched backlog is handled rather than redelivered, and the channel the
   acknowledgements travel over stays open.
 
-  No behaviour this library documented has changed, and the public surface is
-  the same, with one exception: `receiver.ErrDrained` is now `bus.ErrDrained`
-  rather than a sentinel of its own. `errors.Is` answers as it did; a comparison
-  with `==` against the old value would not, and neither would anything matching
-  on the text, which now reads `rabbitmq receiver "<queue>": drained, not
-  restarting`.
+  What a drain and a stop promise is unchanged, and so is the shape of the
+  public surface. Two things about it are not:
 
-  A `Start` that races a `Stop` is now refused with `bus.ErrStopping` instead of
-  installing a second delivery loop over a live one. The client waits that
-  refusal out — it is transient, and belongs to whichever goroutine is still
-  stopping — rather than tearing the connection down over it, because a failed
-  connect costs a reconnect attempt and `MaxReconnectAttempts` should not be
-  spent losing a race.
+  - `receiver.ErrDrained` is now `bus.ErrDrained` rather than a sentinel of its
+    own. `errors.Is` answers as it did; a comparison with `==` against the old
+    value would not, and neither would anything matching on the text, which now
+    reads `rabbitmq receiver "<queue>": drained, not restarting`.
+  - A `Start` that races a `Stop` is refused, with `bus.ErrStopping`, where it
+    used to install a second delivery loop over a live one. The refusal is
+    transient and belongs to whichever goroutine is still stopping, so the
+    client defers to it — `Stop`, then start again — rather than tearing the
+    connection down, because a failed connect costs a reconnect attempt and
+    `MaxReconnectAttempts` should not be spent losing a race.
 
 ### Fixed
 
