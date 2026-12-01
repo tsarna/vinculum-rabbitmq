@@ -2,7 +2,6 @@ package receiver
 
 import (
 	"context"
-	"sync/atomic"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	bus "github.com/tsarna/vinculum-bus"
@@ -46,30 +45,16 @@ type deliverySettleOps struct {
 	// epoch is the receiver's channel generation at the time of delivery. See
 	// Valid.
 	epoch uint64
-
-	// released guards the receiver's unsettled count against being decremented
-	// twice for one delivery. The settler above deduplicates settles, but it
-	// releases its claim when an op returns an error, so a failed ack can be
-	// retried and reach Ack a second time.
-	released atomic.Bool
-}
-
-// release drops this delivery from the receiver's unsettled count, once.
-//
-// It runs even when the op that called it failed. A delivery whose ack did not
-// reach the broker is genuinely still unsettled, but the count exists to tell a
-// shutdown when to stop waiting, and waiting longer for a channel that is
-// refusing acknowledgements does not produce one.
-func (o *deliverySettleOps) release() {
-	if o.released.CompareAndSwap(false, true) {
-		o.r.unsettled.Add(-1)
-	}
 }
 
 // Ack acknowledges the delivery, which is what removes it from the broker's
 // unacknowledged set and frees the prefetch slot it occupies.
+//
+// Dropping the delivery from the unsettled count is the gate's, not this type's:
+// bus.DrainGate.Track wraps these ops and releases after Ack and Nack whether or
+// not they reached the broker, on a Valid that answers false, and once however
+// many of those happen.
 func (o *deliverySettleOps) Ack(_ context.Context) error {
-	defer o.release()
 	return o.d.Ack(false)
 }
 
@@ -85,7 +70,6 @@ func (o *deliverySettleOps) Ack(_ context.Context) error {
 // the dead-letter exchange as itself, with the broker's own x-death header
 // saying it was rejected.
 func (o *deliverySettleOps) Nack(ctx context.Context, reason string) error {
-	defer o.release()
 	if err := o.d.Nack(false, false); err != nil {
 		return err
 	}
@@ -123,21 +107,15 @@ func (o *deliverySettleOps) Keepalive(_ context.Context) (bool, error) {
 // reconnected" says the message will be redelivered, where a raw
 // channel/connection-is-not-open error from deep in the AMQP library says
 // nothing about what became of the message.
-// Saying no is also where the delivery stops being this receiver's to settle,
-// so it is where the unsettled count lets go of it. The settler asks this
-// before every settle and every keepalive and abandons the delivery when the
-// answer is no — never reaching Ack or Nack, and so never reaching the release
-// those two carry. Without this, the count keeps a delivery whose channel has
-// gone, and keeps it forever: every later shutdown would then spend its whole
-// budget waiting for an acknowledgement that cannot be sent, and warn about a
-// message nobody is carrying.
 //
-// The epoch only ever moves forward, so a delivery that has been left behind
-// once is never valid again — which is what makes releasing here final rather
-// than premature.
+// Saying no is also where the delivery stops being this receiver's to settle, so
+// it is where the gate drops it from the unsettled count — see
+// bus.DrainGate.Track, which releases on a false answer because Ack and Nack
+// will never be reached. The epoch only ever moves forward, so a delivery that
+// has been left behind once is never valid again, which is what makes that final
+// rather than premature.
 func (o *deliverySettleOps) Valid() (bool, string) {
 	if o.epoch != o.r.epoch.Load() {
-		o.release()
 		return false, "channel reconnected"
 	}
 	return true, ""
@@ -155,23 +133,31 @@ func (o *deliverySettleOps) Valid() (bool, string) {
 // returns as soon as the message is enqueued. Now it means "whoever finishes
 // the work settles this", and the acknowledgement follows the work however many
 // hops away it happens.
-// Handing one out is what makes the delivery unsettled, so the count is
-// incremented here rather than at the delivery's other end. Teardown waits on
+// Handing one out through the gate is what makes the delivery unsettled, so the
+// count rises here rather than at the delivery's other end. Teardown waits on
 // that count: a delivery a `queue_size` queue is still carrying is acknowledged
 // long after the loop that received it has stopped, and the ack has to find the
-// channel open when it does. Under AckNone there is no settler and nothing to
-// count — the broker considered the message delivered when it sent it.
-func (r *RMQReceiver) newSettler(d amqp.Delivery) (bus.Settler, *deliverySettleOps) {
+// channel open when it does.
+//
+// The second return is the gate's Abandon, for the one path that reaches no
+// settle at all — an observing subscriber, which saw the delivery go past and
+// defers to nobody. It is not a way to release early: every other path here
+// settles, and a settle releases itself.
+//
+// Under AckNone there is no settler, nothing to count and nothing to abandon:
+// the broker considered the message delivered when it sent it. That early return
+// is before the Track call deliberately, since Track counts whatever it is
+// handed.
+func (r *RMQReceiver) newSettler(d amqp.Delivery) (bus.Settler, bus.Abandon) {
 	if r.ackMode == AckNone {
 		return nil, nil
 	}
 	ops := &deliverySettleOps{r: r, d: d, epoch: r.epoch.Load()}
-	r.unsettled.Add(1)
 	opts := []bus.SettlerOption{bus.OnSettleFailure(ops.settleFailed)}
 	if r.ackMode == AckAfterHandling {
 		opts = append(opts, bus.AutoSettle())
 	}
-	return bus.NewSettler(ops, opts...), ops
+	return r.gate.Track(ops, opts...)
 }
 
 // settleFailed logs a settle that failed, wherever it was made: by this

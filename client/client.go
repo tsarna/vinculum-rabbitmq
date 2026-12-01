@@ -9,6 +9,7 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	bus "github.com/tsarna/vinculum-bus"
 	"github.com/tsarna/vinculum-rabbitmq/receiver"
 	"github.com/tsarna/vinculum-rabbitmq/sender"
 	"go.opentelemetry.io/otel/metric"
@@ -401,6 +402,32 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 		if c.isDrained() {
 			startErr = receiver.ErrDrained
 		} else {
+			startErr = r.Start(ctx, ch)
+		}
+		// A Stop on another goroutine — a channel recovery rolling back, or a
+		// disconnect — is still finishing with the previous read cycle. It gives
+		// the cycle up before it waits for the delivery loop, so that a stuck
+		// delivery cannot keep a second Stop waiting, and a Start in that window
+		// would install a second loop over a live one. The refusal is transient
+		// and belongs to that other goroutine, so this one waits it out the way
+		// the gate prescribes: Stop, then retry.
+		//
+		// Once, not in a loop. The Stop is bounded — it waits on the owner,
+		// which is bounded by whatever bounded the drain — but a failure here
+		// costs a reconnect attempt, and a client with max_reconnect_attempts
+		// set must not be able to spend them losing this race.
+		//
+		// Retried on the same channel, which is safe because the receiver asks
+		// the gate before it registers anything: a refusal it saw coming left no
+		// consumer behind, so the retry's basic.consume cannot collide with one.
+		// The exception is a Stop that took the cycle after that question was
+		// answered, where the refusal arrives with a consumer registered and the
+		// receiver withdraws it. If that withdrawal is not confirmed the retry
+		// draws a 406 on the tag, which closes the channel and spends the
+		// attempt — the same outcome as not retrying at all, reported less
+		// clearly.
+		if errors.Is(startErr, bus.ErrStopping) {
+			_ = r.Stop()
 			startErr = r.Start(ctx, ch)
 		}
 		if errors.Is(startErr, receiver.ErrDrained) {
@@ -973,6 +1000,18 @@ func (c *Client) recoverReceiverChannel(ctx context.Context, idx int) (chan *amq
 		_ = ch.Close()
 		if errors.Is(startErr, receiver.ErrDrained) {
 			return nil, errDrained
+		}
+		// Reported as itself rather than as a recovery that failed. This
+		// recovery stopped the receiver above, so a Stop still holding the read
+		// cycle is a third party's — the disconnect path's, after a second drop
+		// — and that goroutine is about to reconnect and start the receiver
+		// itself. Deferring to it is the right outcome, and not one to retry
+		// here: the connection this recovery was working on is already going.
+		//
+		// Deliberately not folded into errDrained. The caller treats that as
+		// "nothing will follow", which is the opposite of what is happening.
+		if errors.Is(startErr, bus.ErrStopping) {
+			return nil, fmt.Errorf("receiver is still stopping for the previous channel; deferring to the stop that owns it: %w", startErr)
 		}
 		return nil, fmt.Errorf("restart receiver: %w", startErr)
 	}
