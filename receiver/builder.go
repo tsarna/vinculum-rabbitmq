@@ -213,7 +213,10 @@ func (b *ReceiverBuilder) Build() (*RMQReceiver, error) {
 		logger:         b.logger,
 		meterProvider:  b.meterProvider,
 		tracerProvider: b.tracerProvider,
-		gaveUp:         make(chan struct{}),
-		metrics:        NewReceiverMetrics(b.clientName, meter),
+		// Named for the queue, because that is what identifies which of a
+		// client's receivers an error came from — the client wraps its own name
+		// around whatever this returns.
+		gate:    bus.NewDrainGate(fmt.Sprintf("rabbitmq receiver %q", b.queue)),
+		metrics: NewReceiverMetrics(b.clientName, meter),
 	}, nil
 }

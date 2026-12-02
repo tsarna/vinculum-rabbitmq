@@ -2,7 +2,6 @@ package receiver
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -80,124 +79,45 @@ type RMQReceiver struct {
 	tracerProvider trace.TracerProvider
 	metrics        *ReceiverMetrics
 
-	// Two cancels, because stopping is two things and a graceful shutdown wants
-	// them apart. stopRead is the fallback way to end the delivery loop;
-	// stopWork cancels the context every delivery and every settle rides on,
-	// and so is the one that ends the receiver. stopRead's context is derived
-	// from stopWork's, so cancelling work ends reading too.
+	// gate carries the drain lifecycle this receiver shares with every other:
+	// the two contexts, the bookkeeping a bounded drain needs, and the count of
+	// what is still owed. The one thing the protocols genuinely differ about is
+	// how reading stops, and for AMQP that is stopConsuming.
+	gate *bus.DrainGate
+
+	// ch is the channel deliveries are arriving on, and activeTag the consumer
+	// tag this cycle registered under — the pair stopConsuming withdraws.
+	// Withdrawing the consumer is the one way to stop being sent deliveries
+	// while keeping the channel their acknowledgements travel over. activeTag
+	// differs from consumerTag when nothing configured one. Nothing else here
+	// touches ch; the client owns opening and closing it.
 	//
-	// ch is kept because draining needs it: withdrawing the consumer is an
-	// operation on the channel, and it is the one way to stop being sent
-	// deliveries while keeping the channel that their acknowledgements travel
-	// over. Nothing else here touches it — the client owns opening and closing.
-	mu       sync.Mutex
-	stopRead context.CancelFunc
-	stopWork context.CancelFunc
-	loopDone chan struct{}
-	ch       channel
-	// activeTag is the consumer tag this cycle registered under, which is what
-	// Drain withdraws. It differs from consumerTag when nothing configured one.
+	// Installed with the gate's read cycle rather than beside it: Start holds mu
+	// across gate.Start, and only Stop's retire clears the pair. A pair
+	// installed under a critical section of its own would be a second one, and
+	// the channel-recovery and reconnect paths each start receivers on their own
+	// goroutine — so the loser of that race could clear the winner's pair, or
+	// leave the winner's loop reading one channel while a drain withdrew a
+	// consumer on another, reported success, and left the gate no reason to end
+	// the loop the other way.
+	mu        sync.Mutex
+	ch        channel
 	activeTag string
 
 	// epoch identifies the channel deliveries are currently arriving on. A
 	// delivery tag only means anything on the channel that issued it, so a
 	// settler stamps the epoch it was built under and refuses once it has
-	// moved. Stop is the only place it changes, because a receiver's channel is
-	// only ever replaced across one — and Drain is deliberately not such a
-	// place, which is the whole of what draining adds here.
+	// moved. retire is the only place it changes, because a receiver's channel
+	// is only ever replaced across a Stop — and Drain is deliberately not such
+	// a place, which is the whole of what draining adds here.
 	epoch atomic.Uint64
-
-	// unsettled counts deliveries handed out and not yet acknowledged, nacked,
-	// or abandoned. See Unsettled.
-	unsettled atomic.Int64
-
-	// drained says this receiver has been told to stop consuming, and is the
-	// reason Start refuses afterwards. It is set under mu, which is what makes
-	// it a guarantee rather than a hint: the client's own connect and recovery
-	// paths decide whether to start a receiver and then start it, and a drain
-	// landing between those two steps would otherwise slip through and register
-	// the consumer again — during the phase that waits for it to have finished.
-	// Start reads it under mu before it registers the consumer and again when
-	// it installs the loop, and the second read is what closes that window:
-	// the registration itself is a round trip, made off the lock.
-	drained bool
-
-	// stillDelivering is the loop-done channel of the last loop a Drain or a
-	// Stop took charge of, closed when that loop finally finishes. Nil until
-	// the first of them, and set by every one rather than only by one that
-	// gives up — what makes it answer "no" is the channel being closed, not the
-	// field being absent.
-	//
-	// Stop sets it as well as Drain because the channel-recovery and reconnect
-	// paths stop a receiver on their own goroutines, and a shutdown's Drain, or
-	// another of those Stops, can arrive while one is still waiting for a
-	// delivery. They find the loop already taken, and this is how they find the
-	// loop to wait for instead of reporting it gone.
-	//
-	// A channel rather than a flag because the question is asked a phase later
-	// and the answer moves in between: teardown runs a whole quiesce between
-	// Drain and Stop, so a delivery that overran the drain's deadline by a
-	// moment has very likely finished by the time Stop looks. A flag would say
-	// otherwise and put an error in the log of a shutdown where nothing went
-	// wrong. See stillRunning.
-	stillDelivering atomic.Pointer[chan struct{}]
-
-	// gaveUp is closed the first time a Drain's deadline passes with a delivery
-	// still running. Every Stop waiting for a loop gives up with it, because
-	// the drain has already given that delivery its bounded chance, and a Stop
-	// that went on waiting would hand the same stuck action the unbounded wait
-	// the drain's deadline exists to prevent. Terminal, like drained: a drain
-	// always precedes it, so no later cycle can start.
-	gaveUp     chan struct{}
-	gaveUpOnce sync.Once
-
-	// retired is closed by the Stop that took the current loop, once that Stop
-	// has moved the epoch. A second Stop waits on this rather than on the loop
-	// itself: its caller may start the receiver again straight afterwards, and
-	// an epoch moved after that would retire the new loop's tags instead of
-	// the old one's. Guarded by mu.
-	retired chan struct{}
-}
-
-// giveUp records that a drain's deadline passed with a delivery still running.
-func (r *RMQReceiver) giveUp() {
-	r.gaveUpOnce.Do(func() { close(r.gaveUp) })
-}
-
-func (r *RMQReceiver) hasGivenUp() bool {
-	select {
-	case <-r.gaveUp:
-		return true
-	default:
-		return false
-	}
 }
 
 // Unsettled reports how many deliveries this receiver has handed out that
-// nothing has settled yet.
-//
-// It is not the number of unacknowledged deliveries the broker is holding. A
-// delivery this receiver has given up on — one whose channel went away, taking
-// the only tag that could have acknowledged it — is the broker's business, and
-// nothing in this process is going to settle it. What this counts is the
-// narrower thing a shutdown can usefully wait for: settles that are still
-// coming.
-func (r *RMQReceiver) Unsettled() int { return int(r.unsettled.Load()) }
-
-// stillRunning reports whether a delivery a drain gave up on is running *now*,
-// rather than whether one ever was.
-func (r *RMQReceiver) stillRunning() bool {
-	ch := r.stillDelivering.Load()
-	if ch == nil {
-		return false
-	}
-	select {
-	case <-*ch:
-		return false
-	default:
-		return true
-	}
-}
+// nothing has settled yet. See bus.DrainGate.Unsettled: it is not the number of
+// unacknowledged deliveries the broker is holding, but the narrower thing a
+// shutdown can usefully wait for — settles that are still coming.
+func (r *RMQReceiver) Unsettled() int { return r.gate.Unsettled() }
 
 // Queue returns the AMQP queue this receiver consumes from.
 func (r *RMQReceiver) Queue() string { return r.queue }
@@ -236,24 +156,20 @@ func (r *RMQReceiver) DeclareTopology(ch channel) error {
 //
 // A second call to Start without an intervening Stop is an error.
 func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
-	r.mu.Lock()
-	// Refused after a drain, whether or not this receiver had started when the
-	// drain reached it. A reconnect or a channel recovery ends here, and both
-	// stay live until the connection is closed — so without this a shutdown
-	// could go back to consuming after it had reported that it had stopped.
+	// Asked before registering anything, because registering is a round trip and
+	// undoing it is another — and because a second consumer under the same name
+	// as a live one is not merely wasted traffic on AMQP but a channel-level
+	// error, so a refusal that costs nothing here would cost the caller its
+	// channel. The answer is the gate's own, so the two checks cannot disagree,
+	// and it keeps the distinction the client depends on: ErrStopping is
+	// transient, ErrAlreadyStarted is not.
 	//
-	// It also covers the loop a timed-out Stop abandoned, which is the other
-	// reason not to start again: that loop still owns loopDone, and a second
-	// one over the top would leave two consumers on one channel and this
-	// cycle's Stop waiting forever on the abandoned one. There is no way to
-	// reach that state except through a Drain — a Stop with no drain before it
-	// always waits — so this one flag answers for both, and a separate check on
-	// the abandoned loop would be unreachable.
-	if err := r.startRefusal(); err != nil {
-		r.mu.Unlock()
+	// Advisory all the same. A drain can land immediately after it, which is why
+	// the gate is asked again below, under the lock that installs the cycle —
+	// that answer is the guarantee and this one is the saving.
+	if err := r.gate.StartRefusal(); err != nil {
 		return err
 	}
-	r.mu.Unlock()
 
 	if r.prefetch > 0 {
 		if err := ch.Qos(r.prefetch, 0, false); err != nil {
@@ -286,50 +202,55 @@ func (r *RMQReceiver) Start(ctx context.Context, ch channel) error {
 		return fmt.Errorf("rabbitmq receiver: consume %q: %w", r.queue, err)
 	}
 
-	workCtx, stopWork := context.WithCancel(ctx)
-	readCtx, stopRead := context.WithCancel(workCtx)
-	done := make(chan struct{})
-
+	// The consumer this receiver is now registered as, installed under the lock
+	// the gate's refusal is taken behind, so that the cycle and the pair that
+	// stops it go in together or neither does. Holding mu across gate.Start is
+	// safe because the gate runs both of its hooks — stopConsuming and retire —
+	// with its own lock released, so mu is only ever taken before the gate's and
+	// never after it.
+	//
+	// prev is restored rather than cleared on a refusal: the refusal may be
+	// ErrAlreadyStarted, where the pair that is installed belongs to a live
+	// cycle and clearing it would leave that cycle's drain with no consumer to
+	// withdraw.
 	r.mu.Lock()
-	// Asked again, because the lock was let go for the round trips above, and
-	// a Drain — or a second Start — can have landed in that window. The first
-	// answer only saved a consumer from being registered; this one is what
-	// keeps a refusal true. A Drain that ran in the window found no loop and
-	// reported a clean drain, so installing one now would put a receiver it
-	// has already answered for back to consuming.
-	if err := r.startRefusal(); err != nil {
-		r.mu.Unlock()
-		stopRead()
-		stopWork()
+	prevCh, prevTag := r.ch, r.activeTag
+	r.ch, r.activeTag = ch, tag
+	// A Drain can have landed since the check above: the registration is a round
+	// trip, made off the lock, and the gate is what refuses afterwards. A Drain
+	// that ran in that window found no cycle and reported a clean drain, so
+	// installing one now would put a receiver it has already answered for back
+	// to consuming.
+	err = r.gate.Start(ctx, 1, func(readCtx, workCtx context.Context) {
+		r.runLoop(readCtx, workCtx, deliveries)
+	})
+	if err != nil {
+		r.ch, r.activeTag = prevCh, prevTag
+	}
+	r.mu.Unlock()
+
+	if err != nil {
 		// Withdrawn by name rather than left for the caller's channel close:
 		// the connect path keeps the channel of a receiver it did not start,
 		// and a consumer left on it would hold its prefetch unacknowledged
 		// until the connection closes. A cancel that fails leaves the same
 		// thing, and they are redelivered then.
 		//
-		// Bounded by ctx for the reason Drain's is: the client's Stop waits
-		// for this Start before it closes the connection, and closing it is
-		// what would end a cancel the broker never answers. ctx is the life
-		// context that Stop cancels first. A cancel that timed out is not
+		// Bounded by ctx for the reason the drain's withdrawal is: the client's
+		// Stop waits for this Start before it closes the connection, and closing
+		// it is what would end a cancel the broker never answers. ctx is the
+		// life context that Stop cancels first. A cancel that timed out is not
 		// confirmed, the same as one that failed.
+		//
+		// Off the lock, which is also why it is not deferred inside the critical
+		// section above: it is a broker round trip, and mu is what Start, a
+		// drain's withdrawal and a stop's retire all take.
 		timedOut, cancelErr := cancelConsumer(ctx, ch, tag)
 		if r.ackMode == AckNone {
 			r.reportDiscarded(deliveries, cancelErr == nil && !timedOut)
 		}
 		return err
 	}
-	r.stopWork = stopWork
-	r.stopRead = stopRead
-	r.loopDone = done
-	r.ch = ch
-	r.activeTag = tag
-	// stillDelivering is deliberately left as it is. The guard above has
-	// already established that it is nil or closed, and a closed channel
-	// answers stillRunning the same way nil does — until this cycle's own Drain
-	// replaces it.
-	r.mu.Unlock()
-
-	go r.runLoop(readCtx, workCtx, deliveries, done)
 	return nil
 }
 
@@ -352,7 +273,10 @@ func cancelConsumer(ctx context.Context, ch channel, tag string) (timedOut bool,
 // ErrDrained is wrapped by the error Start returns for a receiver that has been
 // drained. It marks a refusal rather than a failure: the receiver stopped
 // consuming on purpose, and the caller has nothing to retry.
-var ErrDrained = errors.New("drained")
+//
+// The gate's own sentinel, so that errors.Is answers the same whether the
+// refusal came from this receiver's advisory check or from the gate.
+var ErrDrained = bus.ErrDrained
 
 // reportDiscarded counts the deliveries a refused Start received between
 // registering its consumer and withdrawing it, and logs them. Under AckNone the
@@ -388,23 +312,6 @@ func (r *RMQReceiver) reportDiscarded(deliveries <-chan amqp.Delivery, cancelled
 			zap.String("queue", r.queue),
 			zap.Int("discarded", n))
 	}
-}
-
-// startRefusal reports why Start may not install a loop, or nil when it may.
-// Called with r.mu held.
-//
-// A drain is checked before "already started", because after a drain it is the
-// more specific and more useful answer: a drained receiver is still started
-// until Stop runs, and reporting that would send a caller looking for a
-// double-Start that did not happen.
-func (r *RMQReceiver) startRefusal() error {
-	if r.drained {
-		return fmt.Errorf("rabbitmq receiver: %w, not restarting for queue %q", ErrDrained, r.queue)
-	}
-	if r.stopWork != nil {
-		return fmt.Errorf("rabbitmq receiver: already started for queue %q", r.queue)
-	}
-	return nil
 }
 
 // capConsumerTag truncates a consumer tag to fit an AMQP shortstr.
@@ -449,149 +356,67 @@ func capConsumerTag(tag string) string {
 // the loop is ended the other way rather than waited on forever.
 //
 // Bounded by ctx, which the caller sizes: delivery runs user-supplied work.
-//
-// Safe to call before Start, after Stop, or twice — though a second call after
-// one that timed out reports the timeout again rather than a clean drain, since
-// the delivery it gave up on is still running.
-//
-// Terminal for the receiver: Start refuses afterwards, including on a receiver
-// that had not started when the drain reached it. Draining is a shutdown, not a
-// pause, and the client's reconnect and channel-recovery paths both end in
-// Start — so anything short of a permanent refusal leaves a window in which one
-// of them puts the receiver back to consuming.
+// Terminal, and safe before Start, after Stop, or twice — see
+// bus.DrainGate.Drain, which owns all of that. Terminality matters here in
+// particular because the client's reconnect and channel-recovery paths both end
+// in Start, so anything short of a permanent refusal would leave a window in
+// which one of them put the receiver back to consuming.
 func (r *RMQReceiver) Drain(ctx context.Context) error {
+	return r.gate.Drain(ctx, r.stopConsuming)
+}
+
+// stopConsuming withdraws the consumer, and is the whole of what this receiver
+// does differently from every other one: it is the gate's bus.StopReader. It
+// reports whether reading was stopped at the source, which is what lets the
+// loop finish the backlog rather than abandon it; false leaves the gate to end
+// the loop by cancelling the read context instead.
+//
+// Withdrawing the consumer is a synchronous AMQP round trip, so the pair it
+// needs is snapshotted and the lock released before it: basic.cancel waits for
+// basic.cancel-ok with no deadline of its own, so against a connection that has
+// stopped answering it unblocks only when the heartbeat reader gives up — three
+// missed intervals, past a ten-second budget at the ten-second default, and
+// never at all when heartbeats are disabled. Holding mu across that would put
+// Start and a stop's retire behind a dead broker; the gate bounds it with the
+// drain's own deadline, and a Stop that overtakes the drain cancels it.
+func (r *RMQReceiver) stopConsuming(ctx context.Context) bool {
 	r.mu.Lock()
-	// Recorded first and under the same lock Start takes, so a receiver that
-	// has not started yet is still refused afterwards. Draining one of those is
-	// otherwise a no-op that reports success, and the reconnect that was
-	// half-way through starting it would then carry on.
-	r.drained = true
-
-	stopRead := r.stopRead
-	if stopRead == nil {
-		r.mu.Unlock()
-		return r.awaitLoopTakenElsewhere(ctx)
-	}
-	ch, tag, done := r.ch, r.activeTag, r.loopDone
-	r.stopRead = nil
-
-	// Published under the same lock that cleared stopRead, because the two
-	// together are what a concurrent second Drain reads. Between them it would
-	// see the field already taken and no waiter yet, and report a clean drain
-	// that has not happened.
-	if done != nil {
-		r.stillDelivering.Store(&done)
-	}
+	ch, tag := r.ch, r.activeTag
 	r.mu.Unlock()
 
-	// Withdrawing the consumer is a synchronous AMQP round trip, and it is off
-	// the lock and behind ctx for the same reason: basic.cancel waits for
-	// basic.cancel-ok with no deadline of its own, so against a connection that
-	// has stopped answering it unblocks only when the heartbeat reader gives up
-	// — three missed intervals, past a ten-second budget at the ten-second
-	// default, and never at all when heartbeats are disabled. Waiting for it
-	// inline would hand a dead broker the power to stop the process exiting,
-	// which is the failure the bound exists to prevent, and holding the mutex
-	// across it would block Stop behind the same wait.
-	var cancelErr error
-	var timedOut bool
-	if ch != nil {
-		timedOut, cancelErr = cancelConsumer(ctx, ch, tag)
-	}
-	if ch == nil || cancelErr != nil || timedOut {
-		// No consumer to withdraw, or the broker could not be told, or it was
-		// not told in time. Ending the loop directly abandons whatever the
-		// broker already sent — those deliveries are unacknowledged, so they
-		// are redelivered rather than lost, which is the same outcome as the
-		// channel dying underneath us.
-		stopRead()
+	if ch == nil {
+		// Unreachable: the pair is installed under the lock the gate's own
+		// refusal is taken behind, so a cycle the gate handed to this hook has
+		// one. Answered rather than asserted, because false is the safe answer
+		// — the gate ends the loop by cancelling, and the backlog is
+		// redelivered rather than lost.
+		return false
 	}
 
-	// Reported only when the broker actually refused. A cancel that merely
-	// outlived the budget may yet land, and may yet close the delivery stream
-	// behind the backlog exactly as intended, so claiming a redelivery here
-	// would be asserting an outcome that has not happened. The caller is told
-	// the drain timed out, which is what did happen.
-	if cancelErr != nil {
+	timedOut, err := cancelConsumer(ctx, ch, tag)
+	if err != nil {
+		// Reported only when the broker actually refused. A cancel that merely
+		// outlived the budget may yet land, and may yet close the delivery
+		// stream behind the backlog exactly as intended, so claiming a
+		// redelivery here would be asserting an outcome that has not happened —
+		// the drain reports its timeout, which is what did happen.
 		r.logger.Warn("rabbitmq receiver: could not withdraw the consumer; "+
 			"the deliveries the broker has already sent will be redelivered",
 			zap.String("queue", r.queue),
 			zap.String("consumer_tag", tag),
-			zap.Error(cancelErr))
+			zap.Error(err))
+		return false
 	}
 
-	// Checked before the wait below rather than raced against it. Once the
-	// deadline has passed, `done` closes almost at once — stopRead just ended
-	// the loop — so both arms of that select are ready and the choice between
-	// them is random. Half the time it would report a clean drain of a receiver
-	// whose consumer may still be registered.
-	if ctx.Err() != nil {
-		r.giveUp()
-		return fmt.Errorf("rabbitmq receiver: drain queue %q: %w", r.queue, ctx.Err())
-	}
-
-	if done == nil {
-		return nil
-	}
-	select {
-	case <-done:
-		// The loop has gone, so cancelling the read context releases its node
-		// rather than abandoning anything. Not done before the wait: it would
-		// race the loop's own exit and cut the backlog short.
-		stopRead()
-		return nil
-	case <-ctx.Done():
-		r.giveUp()
-		return fmt.Errorf("rabbitmq receiver: drain queue %q: %w", r.queue, ctx.Err())
-	}
-}
-
-// awaitLoopTakenElsewhere is Drain for a receiver whose loop an earlier Drain or
-// a Stop has already taken charge of. There is no consumer left to withdraw,
-// but the loop may still be finishing a delivery, and a drain is a promise that
-// the deliveries already sent have been handled.
-//
-// It waits only when nothing has given up on that delivery yet — which is the
-// case of a Stop from the channel-recovery or reconnect path, still waiting
-// when the shutdown's Drain arrives. After a drain has already timed out on it,
-// waiting again would hand the stuck action a second chance to hold up the
-// process, so the timeout is reported straight away instead.
-func (r *RMQReceiver) awaitLoopTakenElsewhere(ctx context.Context) error {
-	p := r.stillDelivering.Load()
-	if p == nil || !r.stillRunning() {
-		return nil
-	}
-	if r.hasGivenUp() {
-		return fmt.Errorf("rabbitmq receiver: still delivering for queue %q", r.queue)
-	}
-
-	// Not reloaded after the check: this Drain has set drained, so no Start
-	// can install a new loop, and whoever stores the field again stores this
-	// same one.
-	done := *p
-	select {
-	case <-done:
-		return nil
-	case <-r.gaveUp:
-		// Another drain's deadline passed first. Waiting on past it would be
-		// the second chance the check above refuses a drain that arrives later.
-		select {
-		case <-done:
-			return nil
-		default:
-		}
-		return fmt.Errorf("rabbitmq receiver: still delivering for queue %q", r.queue)
-	case <-ctx.Done():
-		// Both may be ready at once, and a delivery that finished at the
-		// deadline was handled, so it is not a timeout.
-		select {
-		case <-done:
-			return nil
-		default:
-		}
-		r.giveUp()
-		return fmt.Errorf("rabbitmq receiver: drain queue %q: %w", r.queue, ctx.Err())
-	}
+	// A cancel that ran out of time is reported to nobody, deliberately. It may
+	// yet land, and may yet close the delivery stream behind the backlog exactly
+	// as intended, so there is no outcome to announce — and the two things that
+	// cut it short both say something already. A drain whose own deadline passed
+	// returns that deadline to its caller; a Stop that overtook the drain
+	// cancelled this round trip because it is about to take the channel the
+	// backlog would have been acknowledged over, which is a redelivery that stop
+	// chose.
+	return !timedOut
 }
 
 // Stop signals the delivery loop to exit and waits for it, then retires every
@@ -600,98 +425,46 @@ func (r *RMQReceiver) awaitLoopTakenElsewhere(ctx context.Context) error {
 // fresh channel) is cheap.
 //
 // It waits for the loop, so a delivery still running finishes and settles
-// normally — with one exception. A Drain that timed out has already given that
-// delivery a bounded chance to finish, and it did not take it; waiting here
-// would hand the same expression a second wait with no bound at all. So Stop
-// cancels and reports rather than blocking, because the one thing a stuck
-// action must never be able to do is stop the process from exiting. Whether it
-// is *still* running is checked here rather than remembered from the drain, a
-// whole phase earlier.
-//
-// That holds whichever comes first, and whichever Stop took the loop. The
-// client's channel-recovery and reconnect paths call Stop on their own
-// goroutines, and one of those can already be waiting when a shutdown's Drain,
-// or another of those Stops, arrives. Every Stop waits on the one live loop —
-// the one it took, or the one another Stop took — until it finishes or a
-// drain's deadline has passed. A Stop that returned early instead would let its
-// caller start a second loop over the top of the first, or let the client's
-// Stop return while a goroutine it joins is still waiting.
-//
-// So a plain Stop with no Drain before it waits for the delivery in flight,
-// however long it runs. The bounded shutdown is Drain(ctx), then Stop.
+// normally — except after a Drain that timed out, which has already given that
+// delivery a bounded chance it did not take. See bus.DrainGate.Stop, which owns
+// that rule and the waiting; a plain Stop with no Drain before it waits for the
+// delivery in flight however long it runs, so the bounded shutdown is Drain(ctx)
+// and then Stop.
 //
 // Safe to call before Start (no-op) or repeatedly; repeated calls repeat the
 // answer, as Drain's do.
 func (r *RMQReceiver) Stop() error {
-	r.mu.Lock()
-	stopWork := r.stopWork
-	done := r.loopDone
-	retired := r.retired
-	if stopWork != nil {
-		retired = make(chan struct{})
-		r.retired = retired
-	}
-	r.stopRead, r.stopWork, r.loopDone, r.ch = nil, nil, nil, nil
-	// Published under the lock that took the loop, for the same reason Drain
-	// publishes it: a concurrent Drain or Stop reads the two together, and
-	// between them would find the loop gone and nothing to wait for.
-	if done != nil {
-		r.stillDelivering.Store(&done)
-	}
-	r.mu.Unlock()
-
-	if stopWork == nil {
-		// Another Stop has the loop, or it was never started. Wait for that
-		// Stop to finish with it, so this caller does not go on to start a
-		// second loop while the first is alive.
-		if retired != nil {
-			select {
-			case <-retired:
-			case <-r.gaveUp:
-			}
-		}
-		return r.stoppedWithDeliveryRunning()
-	}
-	defer close(retired)
-	// Cancelling work cancels reading with it: the read context is derived from
-	// this one, so a Stop that was not preceded by a Drain still ends the loop.
-	stopWork()
-
-	if done != nil {
-		select {
-		case <-done:
-		case <-r.gaveUp:
-			select {
-			case <-done:
-			default:
-				// The epoch still moves. The channel is about to go, and a tag
-				// that outlives it acknowledges nothing — or worse, on a
-				// reconnected channel, acknowledges something else.
-				r.epoch.Add(1)
-				return r.stoppedWithDeliveryRunning()
-			}
-		}
-	}
-
-	// After the loop has drained, not before. Waiting for it means a delivery
-	// still being handled synchronously when Stop was called acknowledges
-	// normally, which is what makes an ordinary shutdown not redeliver its last
-	// message. Only a settle arriving after handling has finished — one held by
-	// an async queue, or by a configuration settling on its own schedule — sees
-	// the new epoch, and for that one the tag really is gone.
-	//
-	// Draining first is what makes that set small: by the time a graceful
-	// shutdown reaches here, the pipeline has emptied and those settles have
-	// already been made.
-	r.epoch.Add(1)
-	return nil
+	return r.gate.Stop(r.retire)
 }
 
-func (r *RMQReceiver) stoppedWithDeliveryRunning() error {
-	if !r.stillRunning() {
-		return nil
-	}
-	return fmt.Errorf("rabbitmq receiver: stopped with a delivery still running for queue %q", r.queue)
+// retire is this receiver's last act on a read cycle: it gives up the consumer
+// the cycle registered and moves the epoch, which is what retires every delivery
+// tag that cycle handed out.
+//
+// The gate runs it on the goroutine that owned the cycle, after the loop has
+// finished or been given up on, and before any second Stop is released — which
+// is what stops it landing after a caller has started the receiver again. A tag
+// that outlived its channel acknowledges nothing, or, on a reconnected channel,
+// acknowledges something else.
+//
+// After the loop, not before: a delivery still being handled synchronously when
+// Stop was called acknowledges normally, which is what makes an ordinary
+// shutdown not redeliver its last message. Only a settle arriving after handling
+// has finished — one held by an async queue, or by a configuration settling on
+// its own schedule — sees the new epoch, and for that one the tag really is
+// gone. Draining first is what makes that set small: by the time a graceful
+// shutdown reaches here the pipeline has emptied and those settles have been
+// made.
+//
+// abandoned is not consulted. The channel is going either way, so the tags are
+// dead either way, and a delivery the drain gave up on is exactly the one whose
+// settle must be told the tag has gone rather than left to fail against a closed
+// channel.
+func (r *RMQReceiver) retire(abandoned bool) {
+	r.mu.Lock()
+	r.ch, r.activeTag = nil, ""
+	r.mu.Unlock()
+	r.epoch.Add(1)
 }
 
 // runLoop reads deliveries until the read context is cancelled or the
@@ -708,8 +481,11 @@ func (r *RMQReceiver) stoppedWithDeliveryRunning() error {
 // A drain does not use readCtx at all in the ordinary case: withdrawing the
 // consumer closes the deliveries channel behind whatever the broker had already
 // sent, so the loop finishes that backlog and leaves through the `!ok` branch.
-func (r *RMQReceiver) runLoop(readCtx, workCtx context.Context, deliveries <-chan amqp.Delivery, done chan struct{}) {
-	defer close(done)
+//
+// Returning is how this loop reports itself finished — the gate counts it out
+// and closes the cycle. It must not stop its own receiver: a loop that called
+// Stop or Drain would wait for itself. See bus.DrainGate.
+func (r *RMQReceiver) runLoop(readCtx, workCtx context.Context, deliveries <-chan amqp.Delivery) {
 	for {
 		select {
 		case <-readCtx.Done():
@@ -743,7 +519,7 @@ func (r *RMQReceiver) handleDelivery(ctx context.Context, d amqp.Delivery) {
 	// acknowledgement is then one policy over one mechanism rather than a
 	// second route to the broker, and a configuration that settled the message
 	// itself is not settled over the top of.
-	settler, ops := r.newSettler(d)
+	settler, abandon := r.newSettler(d)
 
 	vinculumTopic, fields, sub, fallbackAction, err := r.resolveTopicPart1(d.RoutingKey)
 	if err != nil {
@@ -887,8 +663,8 @@ func (r *RMQReceiver) handleDelivery(ctx context.Context, d amqp.Delivery) {
 	// coming from anywhere and this delivery has to be released by hand or the
 	// count never comes back down. It is the only path through here that
 	// reaches no settler at all: every failure above nacks, and a nack releases.
-	if ops != nil && bus.DispositionOf(r.subscriber) == bus.Observed {
-		ops.release()
+	if abandon != nil && bus.DispositionOf(r.subscriber) == bus.Observed {
+		abandon()
 	}
 
 	if err != nil {

@@ -1037,10 +1037,15 @@ func TestAReconnectDoesNotStartASecondLoopBehindAStuckRecovery(t *testing.T) {
 		return logs.FilterMessage("rabbitmq client: connection closed; reconnecting").Len() == 1
 	}, 2*time.Second, 5*time.Millisecond)
 
-	// Long enough for a reconnect that did not wait to have registered its
-	// consumer: the fake broker answers at once.
-	time.Sleep(200 * time.Millisecond)
-	assert.Equal(t, 1, broker.consumeCalls(),
+	// An absence, so it is polled rather than sampled once, and the poll starts
+	// after the event that would raise the value: the log above is written
+	// before the reconnect stops its receivers, and a reconnect that did not
+	// wait for the stuck loop would go on to dial, declare and consume — with a
+	// 10ms backoff and a fake broker that answers at once, many times over
+	// inside this window. Sampling after a sleep passes for a reconnect that is
+	// merely slow.
+	assert.Never(t, func() bool { return broker.consumeCalls() != 1 },
+		500*time.Millisecond, 5*time.Millisecond,
 		"a second consumer was registered while the first loop was still delivering")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)

@@ -456,7 +456,9 @@ func TestRunLoop_ExitsOnContextCancel(t *testing.T) {
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 
-	go r.runLoop(ctx, ctx, deliveries, done)
+	// The gate counts a reader out and closes the cycle when its loop returns,
+	// so a test driving runLoop directly owns that signal itself.
+	go func() { defer close(done); r.runLoop(ctx, ctx, deliveries) }()
 	cancel()
 	<-done // must return promptly
 }
@@ -474,7 +476,7 @@ func TestRunLoop_ProcessesUntilChannelClosed(t *testing.T) {
 	deliveries <- amqp.Delivery{Acknowledger: a, RoutingKey: "c.d", Body: []byte("2"), DeliveryTag: 2}
 	close(deliveries)
 
-	go r.runLoop(context.Background(), context.Background(), deliveries, done)
+	go func() { defer close(done); r.runLoop(context.Background(), context.Background(), deliveries) }()
 	<-done
 
 	assert.Equal(t, 2, sub.calls)

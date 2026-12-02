@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The receiver's drain lifecycle is now `bus.DrainGate`'s.** Stopping a
+  receiver was about seventy lines of two-context, is-it-still-delivering,
+  has-someone-given-up bookkeeping, and every inbound library had its own copy —
+  which is how the same coverage gap came to be found three times. The lifecycle
+  now lives once, in `vinculum-bus`, and this receiver keeps only the thing that
+  is actually AMQP's: a drain withdraws the consumer with `basic.cancel`, so the
+  prefetched backlog is handled rather than redelivered, and the channel the
+  acknowledgements travel over stays open.
+
+  What a drain and a stop promise is unchanged, and so is the shape of the
+  public surface. Two things about it are not:
+
+  - `receiver.ErrDrained` is now `bus.ErrDrained` rather than a sentinel of its
+    own. `errors.Is` answers as it did; a comparison with `==` against the old
+    value would not, and neither would anything matching on the text, which now
+    reads `rabbitmq receiver "<queue>": drained, not restarting`.
+  - A `Start` that races a `Stop` is refused, with `bus.ErrStopping`, where it
+    used to install a second delivery loop over a live one. The connect path
+    treats that refusal as a failed connect: the connection is torn down and the
+    reconnect loop tries again after its backoff, by which time the `Stop` that
+    refused it has finished. Waiting the refusal out instead would be cheaper,
+    and is what the gate prescribes, but no `Stop` in this client is yet tied to
+    the cycle its caller installed — so the `Stop` that waiting requires can
+    stop a cycle a channel recovery has just installed. See
+    [#27](https://github.com/tsarna/vinculum-rabbitmq/issues/27).
+
+### Fixed
+
+- **A drain whose deadline passed on a delivery loop that had in fact finished
+  no longer poisons every later wait.** That verdict is terminal: once recorded,
+  every `Stop` gives up with it rather than waiting. It was recorded whenever
+  the deadline expired, including where the loop had already gone — so a
+  shutdown where nothing went wrong could report a delivery still running. The
+  gate records it only when there is something left to give up on.
+
+- **No `Stop` returns before the delivery tags of the cycle it answered for have
+  been retired.** A second `Stop` could return as soon as another drain had
+  given up, which is before the first `Stop` moved the channel generation — and
+  its caller is free to start the receiver again immediately, which would have
+  retired the new cycle's tags instead of the old one's.
+
 ## [0.12.1] - 2026-11-29
 
 ### Fixed

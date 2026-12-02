@@ -21,6 +21,8 @@ github.com/tsarna/vinculum-bus v0.20.0 h1:Zo8DEdDMuz13OLmcTFsHWsYi+sjNPWFQFO8eXh
 github.com/tsarna/vinculum-bus v0.20.0/go.mod h1:aDWU03rnNrWcG4d/cC07NUeMEVatGD9Xt2UuEjLAjf8=
 github.com/tsarna/vinculum-bus v0.21.0 h1:+mkS4JKdJO7eqcmyopds/9k99WksEh1CqFN1wfk4SE0=
 github.com/tsarna/vinculum-bus v0.21.0/go.mod h1:EdWejdsfipBy3Q65u8KONoWsGyJnJmHGfdRKn5Iz2yw=
+github.com/tsarna/vinculum-bus v0.22.0 h1:Fr/HhPbaQ1ZHDcJRGd+S2VfnStFgK1OI1AC1E61mAE8=
+github.com/tsarna/vinculum-bus v0.22.0/go.mod h1:EdWejdsfipBy3Q65u8KONoWsGyJnJmHGfdRKn5Iz2yw=
 github.com/tsarna/vinculum-wire v0.5.0 h1:MHqu1L+7ieNsxrcHuLxhaKPn3euTDqFchUdn9AnUfvw=
 github.com/tsarna/vinculum-wire v0.5.0/go.mod h1:hh64ALOi1PX+YfFpnKTFL/y0X79mvaDuTepRaiNHN7w=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=

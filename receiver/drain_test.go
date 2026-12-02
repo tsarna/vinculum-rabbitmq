@@ -136,18 +136,30 @@ func TestDrainWithdrawsTheConsumer(t *testing.T) {
 // instead of being redelivered on the next boot — up to `prefetch` of them,
 // ten by default.
 func TestDrainHandlesWhatTheBrokerHadAlreadySent(t *testing.T) {
-	sub := &fakeSubscriber{}
-	r, fc, a := drainFixture(t, AckAfterHandling, sub)
+	b := newBlocker()
+	r, fc, a := drainFixture(t, AckAfterHandling, b)
 
-	// Queued but not yet read: the loop is blocked on the first one only after
-	// it takes it, so filling the buffer models a prefetched backlog.
 	for i := 1; i <= 5; i++ {
 		require.True(t, deliver(fc, a, "m", uint64(i)))
 	}
+	// Held inside the first delivery, with the other four still queued. Without
+	// this the loop simply consumes all five as they arrive and the drain has no
+	// backlog to preserve, so the test passes whatever the drain does with one —
+	// which is how it read before.
+	<-b.entered
 
-	require.NoError(t, drained(t, r))
+	result := make(chan error, 1)
+	go func() { result <- drained(t, r) }()
 
-	assert.Equal(t, 5, calls(sub), "the drain abandoned the prefetched backlog")
+	// The withdrawal has happened and the four are still queued behind the held
+	// delivery. From here, a drain that ended the loop by cancelling instead
+	// would abandon them.
+	require.Eventually(t, func() bool { return cancels(fc) == 1 },
+		2*time.Second, time.Millisecond, "the drain never withdrew the consumer")
+	close(b.release)
+
+	require.NoError(t, <-result)
+	assert.Equal(t, int64(5), b.handled.Load(), "the drain abandoned the prefetched backlog")
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	assert.Equal(t, 5, a.acks, "the backlog was handled but not acknowledged")
@@ -250,20 +262,6 @@ func TestUnsettledCountsWhatIsStillOwed(t *testing.T) {
 	require.NoError(t, drained(t, r))
 }
 
-// Under AckAfterHandling the framework settles when the work finishes, so the
-// count comes back to zero on its own and a shutdown waits for nothing.
-func TestUnsettledReturnsToZeroWhenTheFrameworkSettles(t *testing.T) {
-	sub := &fakeSubscriber{}
-	r, fc, a := drainFixture(t, AckAfterHandling, sub)
-
-	require.True(t, deliver(fc, a, "hi", 1))
-	waitCalls(t, sub, 1)
-
-	assert.Eventually(t, func() bool { return r.Unsettled() == 0 },
-		2*time.Second, 10*time.Millisecond,
-		"an automatically settled delivery stayed on the books")
-}
-
 // Under AckNone the broker considered the message delivered when it sent it.
 // There is no settler and nothing to answer for, so nothing should be counted —
 // a count that never comes down makes every later shutdown wait out its budget.
@@ -277,37 +275,6 @@ func TestAckNoneCountsNothing(t *testing.T) {
 	assert.Equal(t, 0, r.Unsettled())
 	require.NoError(t, drained(t, r))
 	assert.Equal(t, 0, r.Unsettled())
-}
-
-// A delivery whose channel has gone can never be acknowledged: the tag it holds
-// means nothing on any other channel. The settler asks Valid() *before* it runs
-// Ack or Nack and abandons the delivery when the answer is no, so a stale
-// delivery never reaches the release those two carry — and a count that only
-// released there would keep it forever, with every later shutdown spending its
-// whole budget on it.
-func TestUnsettledLetsGoOfADeliveryWhoseChannelHasGone(t *testing.T) {
-	sub := &capturingSubscriber{}
-	r, fc, a := drainFixture(t, AckManual, sub)
-
-	require.True(t, deliver(fc, a, "hi", 1))
-	// Waiting on the captured context rather than on the count: the count is
-	// incremented where the settler is built, which is *before* the subscriber
-	// runs, so a wait on it can win the race to read a context that is not
-	// there yet.
-	require.Eventually(t, func() bool { return sub.ctx.Load() != nil },
-		3*time.Second, 5*time.Millisecond)
-	require.Equal(t, 1, r.Unsettled())
-
-	// What a reconnect does: the loop stops and every tag it issued retires.
-	require.NoError(t, r.Stop())
-
-	settler := bus.SettlerFromContext(*sub.ctx.Load())
-	settled, err := settler.Ack(context.Background())
-	require.Error(t, err)
-	assert.False(t, settled)
-
-	assert.Equal(t, 0, r.Unsettled(),
-		"a delivery this receiver can no longer settle stayed on the books")
 }
 
 // capturingSubscriber keeps the delivery context so a test can settle through
@@ -365,6 +332,10 @@ type blocker struct {
 	// the settler riding on it while the delivery is still held.
 	ctx             atomic.Pointer[context.Context]
 	errAfterRelease atomic.Pointer[error]
+
+	// handled counts the deliveries that reached this subscriber, which is what
+	// says whether a backlog was finished or abandoned.
+	handled atomic.Int64
 }
 
 func newBlocker() *blocker {
@@ -382,110 +353,8 @@ func (b *blocker) OnEvent(ctx context.Context, _ string, _ any, _ map[string]str
 	<-b.release
 	err := ctx.Err()
 	b.errAfterRelease.Store(&err)
+	b.handled.Add(1)
 	return nil
-}
-
-// Draining must not cancel the work it is waiting for. Reading and delivering
-// share one context until this splits them, and the fallback path cancels the
-// read one — so a delivery running when the fallback fires would be aborted,
-// and with it the acknowledgement it was about to produce.
-func TestTheFallbackDoesNotCancelTheDeliveryInFlight(t *testing.T) {
-	b := newBlocker()
-	r, fc, a := drainFixture(t, AckAfterHandling, b)
-
-	require.True(t, deliver(fc, a, "hi", 1))
-	<-b.entered
-
-	// Force the fallback: the cancel cannot be sent, so the drain ends the loop
-	// through the read context instead.
-	fc.mu.Lock()
-	fc.cancelErr = errors.New("channel/connection is not open")
-	fc.mu.Unlock()
-
-	result := make(chan error, 1)
-	go func() { result <- drained(t, r) }()
-
-	time.Sleep(100 * time.Millisecond)
-	close(b.release)
-
-	require.NoError(t, <-result)
-	got := b.errAfterRelease.Load()
-	require.NotNil(t, got)
-	assert.NoError(t, *got, "the drain cancelled the context the delivery was running on")
-}
-
-// Delivery runs user-supplied work, so a drain that waited for it
-// unconditionally would hand one stuck expression the power to stop a process
-// from exiting. The caller's context is the bound.
-func TestDrainIsBoundedByItsContext(t *testing.T) {
-	b := newBlocker()
-	r, fc, a := drainFixture(t, AckAfterHandling, b)
-	defer close(b.release)
-
-	require.True(t, deliver(fc, a, "hi", 1))
-	<-b.entered
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	err := r.Drain(ctx)
-	require.Error(t, err, "drain waited for an action that never returned")
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Less(t, time.Since(start), time.Second)
-
-	// And it stays reported.
-	assert.Error(t, r.Drain(context.Background()))
-}
-
-// The bound above is worth nothing if the same stuck action then meets an
-// unbounded wait one phase later. Stop cancels and reports instead.
-func TestStopDoesNotWaitAgainForADeliveryTheDrainGaveUpOn(t *testing.T) {
-	b := newBlocker()
-	r, fc, a := drainFixture(t, AckAfterHandling, b)
-	defer close(b.release)
-
-	require.True(t, deliver(fc, a, "hi", 1))
-	<-b.entered
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	require.Error(t, r.Drain(ctx))
-
-	stopped := make(chan error, 1)
-	go func() { stopped <- r.Stop() }()
-
-	select {
-	case err := <-stopped:
-		assert.Error(t, err, "stopping past a running delivery should say so")
-		assert.Error(t, r.Stop(), "the second call should repeat the answer")
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stop blocked on the delivery the drain had already given up on")
-	}
-}
-
-// A whole phase runs between Drain and Stop, so a delivery that overran the
-// drain's deadline by a moment has very likely finished by the time Stop asks.
-// Remembering the drain's verdict instead of re-checking puts an error in the
-// log of a shutdown where nothing went wrong.
-func TestStopReportsCleanlyWhenTheDeliveryFinishedAfterTheDrainGaveUp(t *testing.T) {
-	b := newBlocker()
-	r, fc, a := drainFixture(t, AckAfterHandling, b)
-
-	require.True(t, deliver(fc, a, "hi", 1))
-	<-b.entered
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	require.Error(t, r.Drain(ctx), "the drain should have given up")
-
-	close(b.release)
-	assert.Eventually(t, func() bool { return r.Drain(context.Background()) == nil },
-		2*time.Second, 10*time.Millisecond,
-		"Drain kept reporting a timeout for a delivery that had finished")
-
-	assert.NoError(t, r.Stop(),
-		"Stop reported a delivery still running that had already finished")
 }
 
 // A Stop that gives up on a delivery still retires every tag it handed out.
@@ -520,43 +389,6 @@ func TestStopRetiresTagsEvenWhenItGivesUpOnADelivery(t *testing.T) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	assert.Zero(t, a.acks, "an acknowledgement went out on a channel that had gone")
-}
-
-// The count is decremented once per delivery however many times an op runs.
-// The settler releases its claim when an op returns an error — so a failed
-// acknowledgement can be retried and reach Ack a second time — and a count that
-// went negative would *subtract* from the shutdown phase's total, cancelling a
-// real backlog somewhere else and skipping the wait entirely.
-func TestAFailedAckDoesNotReleaseTheCountTwice(t *testing.T) {
-	sub := &capturingSubscriber{}
-	r, fc, a := drainFixture(t, AckManual, sub)
-
-	a.ackErr = errors.New("channel/connection is not open")
-
-	require.True(t, deliver(fc, a, "hi", 1))
-	// Waiting on the captured context rather than on the count: the count is
-	// incremented where the settler is built, which is *before* the subscriber
-	// runs, so a wait on it can win the race to read a context that is not
-	// there yet.
-	require.Eventually(t, func() bool { return sub.ctx.Load() != nil },
-		3*time.Second, 5*time.Millisecond)
-	require.Equal(t, 1, r.Unsettled())
-
-	settler := bus.SettlerFromContext(*sub.ctx.Load())
-	_, err := settler.Ack(context.Background())
-	require.Error(t, err, "the acknowledgement should have failed")
-	assert.Equal(t, 0, r.Unsettled())
-
-	// The settler let go of its claim, so this reaches the op a second time.
-	a.mu.Lock()
-	a.ackErr = nil
-	a.mu.Unlock()
-	settled, err := settler.Ack(context.Background())
-	require.NoError(t, err)
-	assert.True(t, settled)
-
-	assert.Equal(t, 0, r.Unsettled(), "the count went negative on a retried settle")
-	require.NoError(t, drained(t, r))
 }
 
 // A consumer tag is a shortstr, and the wire encoder writes its length in one
@@ -604,68 +436,6 @@ func TestAConfiguredTagIsCappedWhereItIsRegistered(t *testing.T) {
 		"an over-length tag reached Consume and would arrive truncated")
 }
 
-// Draining is terminal, and it has to be. The client's reconnect and
-// channel-recovery paths both end in Start and both stay live until the
-// connection closes, so a refusal that lapsed would leave a window in which one
-// of them puts the receiver back to consuming — during the phase that waits for
-// it to have finished.
-//
-// It covers the abandoned loop too: a Stop that gave up on a delivery leaves
-// that delivery's loop still holding loopDone, and a second loop over the top
-// would leave the next Stop waiting forever on it. There is no way to reach
-// that state except through a Drain, so the one refusal answers for both.
-func TestStartRefusesAfterADrain(t *testing.T) {
-	b := newBlocker()
-	r, fc, a := drainFixture(t, AckAfterHandling, b)
-	defer close(b.release)
-
-	require.True(t, deliver(fc, a, "hi", 1))
-	<-b.entered
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	require.Error(t, r.Drain(ctx))
-
-	// Deliberately no Stop before this. With one, `stopWork` is nil and the
-	// refusal comes from the "already started" branch instead — which is how
-	// this test used to hide the guards being in the wrong order.
-	fresh := &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 4)}
-	err := r.Start(context.Background(), fresh)
-	require.Error(t, err, "starting again would put the receiver back to consuming")
-	assert.Contains(t, err.Error(), "drained",
-		"a drained receiver reports the drain, not a double-Start that did not happen")
-
-	require.Error(t, r.Stop())
-
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-	assert.Equal(t, 1, fc.consumeCalls, "a second consumer was registered")
-}
-
-// The same refusal on a receiver the drain reached *before* it started, which
-// is the interleaving a client-level flag alone cannot close: the connect path
-// decides whether to start a receiver and then starts it, and a drain landing
-// between those two steps would otherwise slip through.
-func TestStartRefusesAfterADrainThatFoundItUnstarted(t *testing.T) {
-	r, err := NewReceiver().
-		WithClientName("c").
-		WithQueue("q").
-		WithSubscriber(&fakeSubscriber{}).
-		Build()
-	require.NoError(t, err)
-
-	require.NoError(t, r.Drain(context.Background()),
-		"draining a receiver that never started is a clean no-op")
-
-	fc := &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 4)}
-	startErr := r.Start(context.Background(), fc)
-	require.ErrorIs(t, startErr, ErrDrained, "a drain must be remembered by a receiver that had not started")
-
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-	assert.Zero(t, fc.consumeCalls, "the consumer was registered after the drain")
-}
-
 // Withdrawing the consumer is a synchronous round trip with no deadline of its
 // own: it unblocks when the heartbeat reader gives up — three missed intervals
 // — and never at all when heartbeats are disabled. Running it inline would put
@@ -696,105 +466,6 @@ func TestDrainIsBoundedEvenWhileWithdrawingTheConsumer(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the drain blocked on withdrawing the consumer, past its own deadline")
 	}
-}
-
-// A cancel that outlives the budget must still stop the loop. Withdrawing the
-// consumer is the graceful way out; when it does not come back in time the
-// blunt one has to happen anyway, or the receiver goes on consuming straight
-// through the phase that is waiting for it to have finished — which is the
-// whole hazard the drain exists to remove, reached by way of its own timeout.
-func TestATimedOutDrainStopsTheLoopAnyway(t *testing.T) {
-	sub := &fakeSubscriber{}
-	r, fc, a := drainFixture(t, AckAfterHandling, sub)
-
-	block := make(chan struct{})
-	defer close(block)
-	fc.mu.Lock()
-	fc.cancelBlock = block
-	fc.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	result := make(chan error, 1)
-	go func() { result <- r.Drain(ctx) }()
-	select {
-	case err := <-result:
-		require.Error(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("the drain never returned")
-	}
-
-	// The consumer was never withdrawn — the cancel is still blocked — so the
-	// delivery channel is still open and a message can still be offered. It
-	// must not be consumed.
-	require.True(t, deliver(fc, a, "after", 1),
-		"the fake's delivery channel should still be open")
-	time.Sleep(200 * time.Millisecond)
-
-	sub.mu.Lock()
-	defer sub.mu.Unlock()
-	assert.Zero(t, sub.calls, "the receiver kept consuming after a drain that timed out")
-}
-
-// And it reports the timeout rather than a clean drain. Once the deadline has
-// passed the loop ends almost at once, so a wait that raced the two would pick
-// between them at random — and half the time would report success for a
-// receiver whose consumer may still be registered at the broker.
-//
-// Repeated because the failure it guards against is a random choice between two
-// ready channels, so one run proves nothing. The count is calibrated for
-// `-race`, which is how this project runs its tests (and which schedules the
-// two arms far enough apart to make the bug reliable): under `-race` a
-// regression fails ~18 runs in 20, without it roughly one in fifteen.
-func TestATimedOutDrainNeverReportsSuccess(t *testing.T) {
-	for i := 0; i < 50; i++ {
-		sub := &fakeSubscriber{}
-		r, fc, _ := drainFixture(t, AckAfterHandling, sub)
-
-		block := make(chan struct{})
-		fc.mu.Lock()
-		fc.cancelBlock = block
-		fc.mu.Unlock()
-
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-
-		// Off the test goroutine: a regression that blocked here rather than
-		// returning early would otherwise hang the package instead of failing
-		// the line that knows what went wrong — fifty chances to be the hang.
-		result := make(chan error, 1)
-		go func() { result <- r.Drain(ctx) }()
-
-		var err error
-		select {
-		case err = <-result:
-		case <-time.After(2 * time.Second):
-			close(block)
-			cancel()
-			t.Fatalf("the drain blocked on run %d instead of returning at its deadline", i)
-		}
-		cancel()
-		close(block)
-
-		require.Error(t, err, "a drain that blew its deadline reported success on run %d", i)
-	}
-}
-
-// Teardown calls both, in that order, and a receiver that was never started is
-// torn down along with everything else. None of that may panic or block.
-func TestDrainAndStopComposeInAnyOrder(t *testing.T) {
-	r, _, _ := drainFixture(t, AckAfterHandling, &fakeSubscriber{})
-
-	require.NoError(t, drained(t, r))
-	require.NoError(t, drained(t, r))
-	require.NoError(t, r.Stop())
-	require.NoError(t, r.Stop())
-	require.NoError(t, drained(t, r))
-
-	fresh, err := NewReceiver().WithQueue("never-started").WithSubscriber(&fakeSubscriber{}).Build()
-	require.NoError(t, err)
-	assert.NoError(t, fresh.Drain(context.Background()))
-	assert.NoError(t, fresh.Stop())
 }
 
 // consumeHoldingChannel holds Consume until release is closed, so a test can
@@ -839,11 +510,11 @@ func TestStartRefusesADrainThatLandsDuringConsume(t *testing.T) {
 	startErr := <-started
 	require.ErrorIs(t, startErr, ErrDrained, "Start installed a loop after the drain had answered for it")
 
-	r.mu.Lock()
-	running := r.stopWork != nil
-	r.mu.Unlock()
-	assert.False(t, running, "a delivery loop is running on a drained receiver")
-
+	// That no loop is running is the gate's, and structural: a refused Start
+	// never installed a cycle, because the refusal and the installation are the
+	// same critical section. What is this library's, and what is left to assert,
+	// is the undo — the consumer Start had already registered on the broker is
+	// withdrawn, by the name Consume was given.
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	assert.Equal(t, 1, ch.cancelCalls, "the consumer Start registered was left on the channel")
@@ -936,150 +607,214 @@ func TestARefusedStartDoesNotWaitOnAnUnansweredCancel(t *testing.T) {
 	}
 }
 
-// stopInBackground stops r off the test goroutine, the way the client's channel
-// recovery does, and returns once that Stop has taken charge of the loop.
-func stopInBackground(t *testing.T, r *RMQReceiver) <-chan error {
+// stopResult is what one concurrent Stop saw: its error, and the epoch as it
+// stood the instant that Stop returned. Read there rather than afterwards,
+// because what is being tested is an ordering — a Stop must not return before
+// the tags it was answering for have been retired — and reading the epoch after
+// both have returned cannot tell the two orders apart.
+type stopResult struct {
+	err   error
+	epoch uint64
+}
+
+// stopConcurrently calls Stop on n goroutines, the way the client's channel
+// recovery, its reconnect and its shutdown each do, and returns their results.
+// It does not return until every one of them has entered Stop, so that the
+// delivery they are waiting on is still in flight when they get there and
+// exactly one of them owns the cycle.
+//
+// The barrier is "entered Stop", not "took the cycle", which is the gate's own
+// business and not observable from here. The remaining window is the few
+// instructions between the two, and its failure mode is a test that proves less
+// than it meant to rather than one that passes something broken.
+func stopConcurrently(t *testing.T, r *RMQReceiver, n int) <-chan stopResult {
 	t.Helper()
-	stopped := make(chan error, 1)
-	go func() { stopped <- r.Stop() }()
+	var entered atomic.Int64
+	results := make(chan stopResult, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			entered.Add(1)
+			err := r.Stop()
+			results <- stopResult{err: err, epoch: r.epoch.Load()}
+		}()
+	}
 	require.Eventually(t, func() bool {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return r.stopWork == nil
-	}, 2*time.Second, time.Millisecond, "the background Stop never took the loop")
-	return stopped
+		return entered.Load() == int64(n)
+	}, 2*time.Second, time.Millisecond, "only %d of %d Stops ever started", entered.Load(), n)
+	return results
 }
 
-// A channel recovery can be part-way through stopping a receiver, waiting on a
-// stuck delivery, when the shutdown's Drain arrives. The drain finds the loop
-// already taken, and must not report a clean drain for a delivery that is still
-// running — nor may that Stop go on waiting once the drain has given up, or the
-// goroutine it runs on holds up the client's Stop forever.
-func TestADrainBoundsAStopAlreadyWaitingOnAStuckDelivery(t *testing.T) {
-	b := newBlocker()
-	r, fc, a := drainFixture(t, AckAfterHandling, b)
-	defer close(b.release)
-
-	require.True(t, deliver(fc, a, "stuck", 1))
-	<-b.entered
-	stopped := stopInBackground(t, r)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	require.ErrorIs(t, r.Drain(ctx), context.DeadlineExceeded,
-		"the drain reported success with a delivery still running")
-
-	select {
-	case err := <-stopped:
-		assert.Error(t, err, "stopping past a running delivery should say so")
-	case <-time.After(2 * time.Second):
-		t.Fatal("the Stop kept waiting on a delivery the drain had given up on")
-	}
-	assert.Error(t, r.Drain(context.Background()),
-		"a later drain should report the timeout straight away, not wait again")
-}
-
-// The same arrangement, with a delivery that finishes inside the deadline: the
-// drain waits for it and both report cleanly.
-func TestADrainWaitsForADeliveryAStopIsAlreadyWaitingOn(t *testing.T) {
-	b := newBlocker()
-	r, fc, a := drainFixture(t, AckAfterHandling, b)
-
-	require.True(t, deliver(fc, a, "slow", 1))
-	<-b.entered
-	stopped := stopInBackground(t, r)
-
-	time.AfterFunc(100*time.Millisecond, func() { close(b.release) })
-	require.NoError(t, drained(t, r))
-	assert.NotNil(t, b.errAfterRelease.Load(),
-		"the drain returned before the delivery it was waiting for had finished")
-	assert.NoError(t, <-stopped)
-}
-
-// Two Stops at once: a channel recovery's, waiting on a stuck delivery, and the
-// reconnect loop's. The second must wait on the same loop rather than return,
-// or the reconnect starts a second loop while the first is alive and a later
-// drain drains only the idle one. Once a drain has given up, both return.
-func TestASecondStopWaitsOnTheLoopTheFirstTook(t *testing.T) {
-	b := newBlocker()
-	r, fc, a := drainFixture(t, AckAfterHandling, b)
-	defer close(b.release)
-
-	require.True(t, deliver(fc, a, "stuck", 1))
-	<-b.entered
-	first := stopInBackground(t, r)
-
-	second := make(chan error, 1)
-	go func() { second <- r.Stop() }()
-	select {
-	case <-second:
-		t.Fatal("the second Stop returned with the first loop still running")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	require.ErrorIs(t, r.Drain(ctx), context.DeadlineExceeded)
-
-	for name, ch := range map[string]<-chan error{"first": first, "second": second} {
-		select {
-		case err := <-ch:
-			assert.Error(t, err, "%s Stop: stopping past a running delivery should say so", name)
-		case <-time.After(2 * time.Second):
-			t.Fatalf("the %s Stop kept waiting after the drain gave up", name)
-		}
-	}
-}
-
-// A second Stop returns only once the first has retired the old loop's tags.
-// Its caller may start the receiver again at once, and an epoch moved after
-// that would retire the new loop's tags instead.
-func TestASecondStopReturnsAfterTheEpochHasMoved(t *testing.T) {
+// No Stop returns before the cycle's tags have been retired. The caller of one
+// may start the receiver again at once, and an epoch moved after that would
+// retire the new cycle's tags instead of the old one's — so the Stop that does
+// not own the cycle waits for the one that does, including its retire.
+func TestNoStopReturnsBeforeTheEpochHasMoved(t *testing.T) {
 	b := newBlocker()
 	r, fc, a := drainFixture(t, AckAfterHandling, b)
 
 	require.True(t, deliver(fc, a, "slow", 1))
 	<-b.entered
 	before := r.epoch.Load()
-	first := stopInBackground(t, r)
 
-	second := make(chan error, 1)
-	go func() { second <- r.Stop() }()
-	time.AfterFunc(50*time.Millisecond, func() { close(b.release) })
+	stops := stopConcurrently(t, r, 2)
+	// Released only once both are in Stop, so neither can have found the
+	// delivery already finished and taken the empty path through.
+	close(b.release)
 
-	require.NoError(t, <-second)
-	assert.Equal(t, before+1, r.epoch.Load(), "the second Stop returned before the epoch moved")
-	require.NoError(t, <-first)
+	for i := 0; i < 2; i++ {
+		got := <-stops
+		require.NoError(t, got.err)
+		assert.Equal(t, before+1, got.epoch,
+			"a Stop returned before the tags of the cycle it answered for were retired")
+	}
+	assert.Equal(t, before+1, r.epoch.Load(), "the epoch moved more than once for one cycle")
 }
 
-// Two drains waiting on the same stuck delivery, one with a deadline and one
-// without. Once the first gives up, the second stops waiting too, as a drain
-// arriving after the timeout would.
-func TestAnOverlappingDrainGivesUpWithTheFirst(t *testing.T) {
+// cancels reports how many consumers have been withdrawn on fc.
+func cancels(fc *fakeChannel) int {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return fc.cancelCalls
+}
+
+// consumes reports how many consumers have been registered on fc.
+func consumes(fc *fakeChannel) int {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	return fc.consumeCalls
+}
+
+// holdingChannel is a fake channel that holds Consume until it is released.
+func holdingChannel() *consumeHoldingChannel {
+	return &consumeHoldingChannel{
+		fakeChannel: &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 4)},
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+}
+
+type startResult struct {
+	ch  *consumeHoldingChannel
+	err error
+}
+
+// The consumer a drain withdraws belongs to the cycle that is actually reading.
+//
+// The channel-recovery and reconnect paths each open a channel and start the
+// receiver on their own goroutine, so two Starts can be registering consumers at
+// the same time on two different channels, and one of them is going to be
+// refused. The refusal and the record of which channel the receiver is consuming
+// on are therefore one decision: a receiver left holding the refused Start's
+// channel would withdraw a consumer there, report that reading had stopped at
+// the source — and so give the gate no reason to end the live loop the other way
+// — and then spend the whole drain deadline waiting for a loop nothing had
+// asked to stop.
+//
+// Both Starts are held inside Consume until both have arrived, so they reach
+// that decision together on every run rather than when the scheduler happens to
+// overlap them.
+func TestADrainWithdrawsTheConsumerOfTheCycleThatIsReading(t *testing.T) {
+	r, err := NewReceiver().
+		WithClientName("c").
+		WithQueue("q").
+		WithSubscriber(&fakeSubscriber{}).
+		Build()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Stop() })
+
+	first, second := holdingChannel(), holdingChannel()
+	results := make(chan startResult, 2)
+	for _, ch := range []*consumeHoldingChannel{first, second} {
+		go func() { results <- startResult{ch: ch, err: r.Start(context.Background(), ch)} }()
+	}
+	<-first.entered
+	<-second.entered
+	close(first.release)
+	close(second.release)
+
+	var live, refused *consumeHoldingChannel
+	for i := 0; i < 2; i++ {
+		got := <-results
+		if got.err == nil {
+			live = got.ch
+			continue
+		}
+		refused = got.ch
+		assert.ErrorIs(t, got.err, bus.ErrAlreadyStarted,
+			"the second Start was refused for some reason other than the first having installed a cycle")
+	}
+	require.NotNil(t, live, "neither Start installed a cycle")
+	require.NotNil(t, refused, "both Starts installed a cycle")
+
+	// The refused Start withdrew the consumer it had already registered; the
+	// live one's is still registered, because nothing has drained yet.
+	require.Equal(t, 1, cancels(refused.fakeChannel), "the refused Start left its consumer on the channel")
+	require.Equal(t, 0, cancels(live.fakeChannel))
+
+	require.NoError(t, drained(t, r))
+
+	assert.Equal(t, 1, cancels(live.fakeChannel),
+		"the drain did not withdraw the consumer the live loop was reading from")
+	assert.Equal(t, 1, cancels(refused.fakeChannel),
+		"the drain withdrew a consumer on the refused Start's channel")
+}
+
+// A Start refused while a Stop is still finishing with the previous cycle is
+// refused transiently, and says so: the Stop gives the cycle up before it waits
+// for the delivery loop, so that a stuck delivery cannot hold up a second Stop,
+// and a Start in that window would install a second loop over a live one.
+//
+// Both halves matter to a caller, which cannot tell that refusal from a real
+// failure except by its error. The client does not apply the remedy this test
+// ends with — the Stop it would need is not tied to the cycle the Start was
+// refused by, so it tears the connection down and lets the reconnect try again
+// (see client.go's note and vinculum-rabbitmq#27). What the remedy needs from
+// the receiver is pinned here regardless, because that is where it will be
+// applied from once the gate can stop a named cycle.
+func TestAStartRefusedWhileStoppingSucceedsAfterAStop(t *testing.T) {
 	b := newBlocker()
 	r, fc, a := drainFixture(t, AckAfterHandling, b)
-	defer close(b.release)
 
-	require.True(t, deliver(fc, a, "stuck", 1))
+	require.True(t, deliver(fc, a, "slow", 1))
 	<-b.entered
-	stopped := stopInBackground(t, r)
+	stops := stopConcurrently(t, r, 1)
 
-	unbounded := make(chan error, 1)
-	go func() { unbounded <- r.Drain(context.Background()) }()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	require.ErrorIs(t, r.Drain(ctx), context.DeadlineExceeded)
-
-	select {
-	case err := <-unbounded:
-		assert.Error(t, err, "the drain reported success with a delivery still running")
-	case <-time.After(2 * time.Second):
-		t.Fatal("a drain kept waiting on a delivery another drain had given up on")
+	// Polled, because which refusal is owed changes as that Stop proceeds —
+	// "already started" until it takes the cycle, "stopping" from then until it
+	// has finished with it — and the moment it takes the cycle is the gate's own
+	// business, with nothing outside to observe it by. Each attempt gets a
+	// channel of its own, so a poll made of calls leaves nothing behind.
+	var attempts []*fakeChannel
+	var startErr error
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ch := &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 1)}
+		attempts = append(attempts, ch)
+		startErr = r.Start(context.Background(), ch)
+		if errors.Is(startErr, bus.ErrStopping) || time.Now().After(deadline) {
+			break
+		}
+		require.ErrorIs(t, startErr, bus.ErrAlreadyStarted,
+			"a Start that raced a Stop was refused for a third reason")
+		time.Sleep(time.Millisecond)
 	}
-	select {
-	case <-stopped:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the Stop kept waiting after the drain gave up")
+	require.ErrorIs(t, startErr, bus.ErrStopping,
+		"a Start landing while a Stop held the cycle was not refused as transient")
+	// Refused before the broker heard of it, which is what asking the gate
+	// first buys. Registering a second consumer under a live one's name is a
+	// channel-level error on AMQP, so a Start that only found out afterwards
+	// would cost the caller the channel it was given — and then another round
+	// trip to withdraw what it should never have registered.
+	for i, ch := range attempts {
+		assert.Equal(t, 0, consumes(ch), "refused Start %d registered a consumer anyway", i)
+		assert.Equal(t, 0, cancels(ch), "refused Start %d had something to withdraw", i)
 	}
+
+	close(b.release)
+	require.NoError(t, (<-stops).err)
+
+	require.NoError(t, r.Stop(), "the remedy's Stop found something left to do")
+	fresh := &fakeChannel{deliveriesChan: make(chan amqp.Delivery, 4)}
+	assert.NoError(t, r.Start(context.Background(), fresh),
+		"a Start after the Stop that owned the cycle was still refused")
 }
