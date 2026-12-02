@@ -404,49 +404,27 @@ func (c *Client) setupChannels(ctx context.Context, conn *amqp.Connection) error
 		} else {
 			startErr = r.Start(ctx, ch)
 		}
-		// A Stop on another goroutine — a channel recovery rolling back, or a
-		// disconnect — is still finishing with the previous read cycle. It gives
-		// the cycle up before it waits for the delivery loop, so that a stuck
-		// delivery cannot keep a second Stop waiting, and a Start in that window
-		// would install a second loop over a live one. The refusal is transient
-		// and belongs to that other goroutine, so this one defers to it the way
-		// the gate prescribes: Stop, then retry.
+		// bus.ErrStopping — a Stop on another goroutine, a channel recovery or
+		// a disconnect, still finishing with the previous read cycle — falls to
+		// the branch below and is handled as a connect that failed: the channel
+		// closes, cleanup runs, and the reconnect loop tries the whole thing
+		// again after its backoff, by which time that Stop has finished.
 		//
-		// "Defers to it" rather than "waits for it", because the Stop below is
-		// not tied to the one this Start was refused by. If that one finishes
-		// and a recovery starts the receiver again before this line runs, this
-		// Stop takes and retires *that* cycle and the retry installs its own.
-		// Which is the outcome wanted: this is the connect path of the live
-		// connection, so the receiver is its to drive, and a recovery left
-		// holding a channel for a connection that has been replaced rolls it
-		// back when it finds c.conn changed.
+		// Deliberately not waited out here, although the refusal is transient
+		// and the gate's own remedy is Stop-then-retry. The Stop that remedy
+		// calls for is not tied to the cycle this Start was refused by — no Stop
+		// in this client is tied to its caller's cycle — so running one here
+		// stops whatever is current, which at that moment can be a cycle a
+		// recovery has just installed on the connection being replaced. The
+		// retry then installs its own, the recovery's rollback stops *that*, and
+		// the receiver is left registered with the broker and reading nothing
+		// until some later channel error restarts it. Trading a backoff of not
+		// consuming for a stall that does not clear by itself is the wrong way
+		// round.
 		//
-		// Once, not in a loop. A failure here costs a reconnect attempt, and a
-		// client with max_reconnect_attempts set must not be able to spend them
-		// losing this race.
-		//
-		// Not bounded, and no worse than before for it. The gate's Stop waits
-		// out whichever Stop owns the cycle, and that one is bounded only by a
-		// drain's deadline — of which there is none on a recovery rollback or a
-		// disconnect, so a stuck delivery holds it for as long as it runs. That
-		// is already what a reconnect does to itself: handleDisconnect stops
-		// every receiver before it dials, with the same unbounded wait, which is
-		// what TestAReconnectDoesNotStartASecondLoopBehindAStuckRecovery pins.
-		// What bounds the whole thing is Client.Drain(ctx) ahead of the stop.
-		//
-		// Retried on the same channel, which is safe because the receiver asks
-		// the gate before it registers anything: a refusal it saw coming left no
-		// consumer behind, so the retry's basic.consume cannot collide with one.
-		// The exception is a Stop that took the cycle after that question was
-		// answered, where the refusal arrives with a consumer registered and the
-		// receiver withdraws it. If that withdrawal is not confirmed the retry
-		// draws a 406 on the tag, which closes the channel and spends the
-		// attempt — the same outcome as not retrying at all, reported less
-		// clearly.
-		if errors.Is(startErr, bus.ErrStopping) {
-			_ = r.Stop()
-			startErr = r.Start(ctx, ch)
-		}
+		// See #27, which is also where the retry belongs: once the gate can stop
+		// a named cycle, waiting this refusal out costs nothing and saves a
+		// connection and a MaxReconnectAttempts budget.
 		if errors.Is(startErr, receiver.ErrDrained) {
 			c.cfg.Logger.Info("rabbitmq client: connected while draining; not consuming",
 				zap.String("client", c.cfg.ClientName),

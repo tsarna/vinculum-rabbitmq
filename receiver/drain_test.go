@@ -764,10 +764,13 @@ func TestADrainWithdrawsTheConsumerOfTheCycleThatIsReading(t *testing.T) {
 // for the delivery loop, so that a stuck delivery cannot hold up a second Stop,
 // and a Start in that window would install a second loop over a live one.
 //
-// The client's connect path depends on both halves of this. It cannot tell that
-// refusal from a real failure except by its error, and tearing a connection down
-// over it would spend a reconnect attempt on a race it only had to wait out —
-// so it applies the remedy this test ends with: Stop, then start again.
+// Both halves matter to a caller, which cannot tell that refusal from a real
+// failure except by its error. The client does not apply the remedy this test
+// ends with — the Stop it would need is not tied to the cycle the Start was
+// refused by, so it tears the connection down and lets the reconnect try again
+// (see client.go's note and vinculum-rabbitmq#27). What the remedy needs from
+// the receiver is pinned here regardless, because that is where it will be
+// applied from once the gate can stop a named cycle.
 func TestAStartRefusedWhileStoppingSucceedsAfterAStop(t *testing.T) {
 	b := newBlocker()
 	r, fc, a := drainFixture(t, AckAfterHandling, b)

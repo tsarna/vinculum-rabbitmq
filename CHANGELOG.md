@@ -26,11 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     value would not, and neither would anything matching on the text, which now
     reads `rabbitmq receiver "<queue>": drained, not restarting`.
   - A `Start` that races a `Stop` is refused, with `bus.ErrStopping`, where it
-    used to install a second delivery loop over a live one. The refusal is
-    transient and belongs to whichever goroutine is still stopping, so the
-    client defers to it — `Stop`, then start again — rather than tearing the
-    connection down, because a failed connect costs a reconnect attempt and
-    `MaxReconnectAttempts` should not be spent losing a race.
+    used to install a second delivery loop over a live one. The connect path
+    treats that refusal as a failed connect: the connection is torn down and the
+    reconnect loop tries again after its backoff, by which time the `Stop` that
+    refused it has finished. Waiting the refusal out instead would be cheaper,
+    and is what the gate prescribes, but no `Stop` in this client is yet tied to
+    the cycle its caller installed — so the `Stop` that waiting requires can
+    stop a cycle a channel recovery has just installed. See
+    [#27](https://github.com/tsarna/vinculum-rabbitmq/issues/27).
 
 ### Fixed
 
